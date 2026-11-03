@@ -1,0 +1,308 @@
+{
+  "machine": {
+    "date": "2026-11-03T15:58:16+05:30",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "processor": "AMD64 Family 23 Model 160 Stepping 0, AuthenticAMD",
+    "cpu_count": 8,
+    "python": "3.12.10",
+    "torch": "2.15.0+cpu",
+    "torch_threads": 4,
+    "cuda_available": false
+  },
+  "results": [
+    {
+      "case": {
+        "name": "workers",
+        "script": "cause_train.py",
+        "args": [
+          "--cause",
+          "workers"
+        ],
+        "step": 0,
+        "cause": "DATA_WORKERS",
+        "verified": true,
+        "op": null,
+        "module": null,
+        "simulated": false
+      },
+      "got": {
+        "diverged": true,
+        "step": 0,
+        "cause": "DATA_WORKERS",
+        "op": null,
+        "module": null,
+        "verified": true
+      },
+      "detected": true,
+      "localised": null,
+      "cause_correct": true,
+      "fix_check_as_expected": true,
+      "seconds": 72.3
+    },
+    {
+      "case": {
+        "name": "shuffle",
+        "script": "cause_train.py",
+        "args": [
+          "--cause",
+          "shuffle"
+        ],
+        "step": 0,
+        "cause": "DATA_SHUFFLE",
+        "verified": true,
+        "op": null,
+        "module": null,
+        "simulated": false
+      },
+      "got": {
+        "diverged": true,
+        "step": 0,
+        "cause": "DATA_SHUFFLE",
+        "op": null,
+        "module": null,
+        "verified": true
+      },
+      "detected": true,
+      "localised": null,
+      "cause_correct": true,
+      "fix_check_as_expected": true,
+      "seconds": 39.8
+    },
+    {
+      "case": {
+        "name": "seeding",
+        "script": "cause_train.py",
+        "args": [
+          "--cause",
+          "seeding"
+        ],
+        "step": 0,
+        "cause": "SEEDING",
+        "verified": true,
+        "op": null,
+        "module": null,
+        "simulated": false
+      },
+      "got": {
+        "diverged": true,
+        "step": 0,
+        "cause": "SEEDING",
+        "op": null,
+        "module": null,
+        "verified": true
+      },
+      "detected": true,
+      "localised": null,
+      "cause_correct": true,
+      "fix_check_as_expected": true,
+      "seconds": 38.8
+    },
+    {
+      "case": {
+        "name": "cudnn",
+        "script": "cause_train.py",
+        "args": [
+          "--cause",
+          "cudnn"
+        ],
+        "step": 0,
+        "cause": "CUDNN_ALGO",
+        "verified": true,
+        "op": "conv",
+        "module": "blk",
+        "simulated": true
+      },
+      "got": {
+        "diverged": true,
+        "step": 0,
+        "cause": "CUDNN_ALGO",
+        "op": "aten::convolution",
+        "module": "blk",
+        "verified": true
+      },
+      "detected": true,
+      "localised": true,
+      "cause_correct": true,
+      "fix_check_as_expected": true,
+      "seconds": 58.1
+    },
+    {
+      "case": {
+        "name": "atomic",
+        "script": "cause_train.py",
+        "args": [
+          "--cause",
+          "atomic"
+        ],
+        "step": 0,
+        "cause": "ATOMIC_ACCUM",
+        "verified": true,
+        "op": "aten::index_add_",
+        "module": "blk",
+        "simulated": true
+      },
+      "got": {
+        "diverged": true,
+        "step": 0,
+        "cause": "ATOMIC_ACCUM",
+        "op": "aten::index_add_",
+        "module": "blk",
+        "verified": true
+      },
+      "detected": true,
+      "localised": true,
+      "cause_correct": true,
+      "fix_check_as_expected": true,
+      "seconds": 58.9
+    },
+    {
+      "case": {
+        "name": "atomic_raises",
+        "script": "cause_train.py",
+        "args": [
+          "--cause",
+          "atomic_raises"
+        ],
+        "step": 0,
+        "cause": "ATOMIC_ACCUM",
+        "verified": true,
+        "op": "aten::index_add_",
+        "module": "blk",
+        "simulated": true
+      },
+      "got": {
+        "diverged": true,
+        "step": 0,
+        "cause": "ATOMIC_ACCUM",
+        "op": "aten::index_add_",
+        "module": "blk",
+        "verified": true
+      },
+      "detected": true,
+      "localised": true,
+      "cause_correct": true,
+      "fix_check_as_expected": true,
+      "seconds": 49.0
+    },
+    {
+      "case": {
+        "name": "cublas",
+        "script": "cause_train.py",
+        "args": [
+          "--cause",
+          "cublas"
+        ],
+        "step": 0,
+        "cause": "CUBLAS",
+        "verified": true,
+        "op": "aten::addmm",
+        "module": "blk",
+        "simulated": true
+      },
+      "got": {
+        "diverged": true,
+        "step": 0,
+        "cause": "CUBLAS",
+        "op": "aten::addmm",
+        "module": "blk",
+        "verified": true
+      },
+      "detected": true,
+      "localised": true,
+      "cause_correct": true,
+      "fix_check_as_expected": true,
+      "seconds": 64.0
+    },
+    {
+      "case": {
+        "name": "unknown",
+        "script": "cause_train.py",
+        "args": [
+          "--cause",
+          "unknown"
+        ],
+        "step": 0,
+        "cause": "UNKNOWN_OP",
+        "verified": false,
+        "op": "aten::mul",
+        "module": "blk",
+        "simulated": true
+      },
+      "got": {
+        "diverged": true,
+        "step": 0,
+        "cause": "UNKNOWN_OP",
+        "op": "aten::mul",
+        "module": "blk",
+        "verified": false
+      },
+      "detected": true,
+      "localised": true,
+      "cause_correct": true,
+      "fix_check_as_expected": true,
+      "seconds": 86.9
+    },
+    {
+      "case": {
+        "name": "noise_step_2",
+        "script": "noisy_train.py",
+        "args": [
+          "--steps",
+          "5",
+          "--noise-step",
+          "2"
+        ],
+        "step": 2,
+        "cause": "UNKNOWN_OP",
+        "verified": false,
+        "op": "aten::add",
+        "module": "noise",
+        "simulated": false
+      },
+      "got": {
+        "diverged": true,
+        "step": 2,
+        "cause": "UNKNOWN_OP",
+        "op": "aten::add",
+        "module": "noise",
+        "verified": false
+      },
+      "detected": true,
+      "localised": true,
+      "cause_correct": true,
+      "fix_check_as_expected": true,
+      "seconds": 91.6
+    },
+    {
+      "case": {
+        "name": "noise_step_4",
+        "script": "noisy_train.py",
+        "args": [
+          "--steps",
+          "6",
+          "--noise-step",
+          "4"
+        ],
+        "step": 4,
+        "cause": "UNKNOWN_OP",
+        "verified": false,
+        "op": "aten::add",
+        "module": "noise",
+        "simulated": false
+      },
+      "got": {
+        "diverged": true,
+        "step": 4,
+        "cause": "UNKNOWN_OP",
+        "op": "aten::add",
+        "module": "noise",
+        "verified": false
+      },
+      "detected": true,
+      "localised": true,
+      "cause_correct": true,
+      "fix_check_as_expected": true,
+      "seconds": 80.4
+    }
+  ]
+}
