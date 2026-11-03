@@ -1,0 +1,77 @@
+"""Terminal rendering of a Diagnosis (SPEC.md §4 reporter)."""
+
+from __future__ import annotations
+
+from rich.console import Console
+
+from torch_diverge.verify import Diagnosis
+
+
+def _where(d: Diagnosis) -> str:
+    c = d.classification
+    if c is None or (c.module is None and c.op is None):
+        return ""
+    parts = []
+    if c.module:
+        parts.append(f"in {c.module}")
+    if c.op:
+        parts.append(f"operation {c.op}")
+    return ", " + ", ".join(parts)
+
+
+def verdict(d: Diagnosis) -> str | None:
+    v = d.verification
+    if v is None or v.verified is None:
+        return None
+    return "Fix verified" if v.verified else "Fix not verified"
+
+
+def headline(d: Diagnosis) -> str:
+    """One-paragraph summary, in the shape of the SPEC.md §3 example."""
+    cmp = d.compare
+    if not cmp.diverged:
+        return f"The runs are bitwise identical over {cmp.steps_compared} compared steps."
+    text = f"First divergence at step {cmp.step}{_where(d)}."
+    c = d.classification
+    if c is None:
+        return text + (f" {d.note}" if d.note else "")
+    text += f" Cause: {c.cause.value}."
+    state = verdict(d)
+    if state and d.verification:
+        text += f" {state}: {d.verification.method}."
+    return text
+
+
+def print_diagnosis(console: Console, d: Diagnosis) -> None:
+    cmp = d.compare
+    if cmp.env_diff:
+        console.print("[yellow]Environments differ:[/yellow]", soft_wrap=True)
+        for field, (va, vb) in cmp.env_diff.items():
+            console.print(f"  {field}: {va!r} vs {vb!r}", soft_wrap=True)
+    if cmp.length_mismatch:
+        console.print(
+            f"[yellow]Run lengths differ ({cmp.length_mismatch[0]} vs {cmp.length_mismatch[1]}); "
+            f"compared {cmp.steps_compared} common steps.[/yellow]",
+            soft_wrap=True,
+        )
+    if not cmp.diverged:
+        console.print(f"[green]{headline(d)}[/green]", soft_wrap=True)
+        return
+    console.print(f"[bold red]{headline(d)}[/bold red]", soft_wrap=True)
+    c = d.classification
+    if c is None:
+        return
+    console.print(f"  Evidence: {c.evidence}", soft_wrap=True)
+    console.print(f"  Suggested fix: {c.suggested_fix}", soft_wrap=True)
+    if d.verification:
+        colour = {True: "green", False: "red", None: "yellow"}[d.verification.verified]
+        console.print(
+            f"  [{colour}]{verdict(d) or 'Verification'}[/{colour}]: {d.verification.detail}",
+            soft_wrap=True,
+        )
+    if c.stack:
+        console.print("  Stack of the divergent op:", soft_wrap=True)
+        for frame in c.stack[-8:]:
+            console.print(f"    {frame}", soft_wrap=True, markup=False)
+    if d.note:
+        console.print(f"[yellow]{d.note}[/yellow]", soft_wrap=True)
