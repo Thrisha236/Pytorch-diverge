@@ -128,11 +128,11 @@ def _collect(parts: list[bytes | memoryview], obj: object) -> None:
     if isinstance(obj, torch.Tensor):
         c = _to_cpu(obj).contiguous()
         parts.append(b"T" + str(c.dtype).encode() + str(tuple(c.shape)).encode())
-        parts.append(memoryview(c.reshape(-1).view(torch.uint8).numpy()))
+        parts.append(c.reshape(-1).view(torch.uint8).numpy().data)  # zero-copy memoryview
     elif isinstance(obj, np.ndarray) and not obj.dtype.hasobject:
         a = np.ascontiguousarray(obj)
         parts.append(b"N" + str(a.dtype).encode() + str(a.shape).encode())
-        parts.append(memoryview(a.reshape(-1).view(np.uint8)))
+        parts.append(a.reshape(-1).view(np.uint8).data)  # zero-copy memoryview
     elif isinstance(obj, Mapping):
         parts.append(b"D" + str(len(obj)).encode())
         for k in sorted(obj, key=repr):
