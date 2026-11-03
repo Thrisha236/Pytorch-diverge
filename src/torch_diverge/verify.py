@@ -1,0 +1,211 @@
+"""Fix verification by rerunning, and the end-to-end diagnosis (SPEC.md §7, §6.4-6.5).
+
+Data and seeding fixes are verified by recording both runs again with the fix applied and
+checking that the field behind the cause now matches at every step. Op-level fixes are verified
+by replaying the divergent step twice with the fix applied: the outputs must match, or (for
+ATOMIC_ACCUM) PyTorch must raise its "no deterministic implementation" error, which confirms
+the op.
+"""
+
+from __future__ import annotations
+
+import os
+import subprocess
+from pathlib import Path
+
+from pydantic import BaseModel
+
+from torch_diverge.causes import Cause
+from torch_diverge.classify import Classification, ProbeResult, classify
+from torch_diverge.compare import CompareResult, compare_runs
+from torch_diverge.fixes import Fix, fix_env
+from torch_diverge.recorder.coarse import ENV_CKPT_EVERY, ENV_MAX_STEPS, ENV_OUT
+from torch_diverge.replay import (
+    ENV_REPLAY_RUN,
+    NondeterministicOpError,
+    ReplayResult,
+    capture_stack,
+    replay_step,
+)
+from torch_diverge.store import RunStore
+
+# Which recorded field must now match at every step for each data/seeding fix.
+_FIELD_BEHIND = {
+    Cause.DATA_WORKERS: "batch_hash",
+    Cause.DATA_SHUFFLE: "batch_hash",
+    Cause.SEEDING: "rng_hash",
+}
+_DETERMINISTIC_MODE = Fix(deterministic_algorithms=True)
+
+
+class Verification(BaseModel):
+    verified: bool | None  # None: nothing to verify (reported-only causes)
+    method: str
+    detail: str
+
+
+class _Context(BaseModel):
+    run_a: str
+    run_b: str
+    command: list[str]
+
+
+class Diagnosis(BaseModel):
+    compare: CompareResult
+    replay: ReplayResult | None = None
+    classification: Classification | None = None
+    verification: Verification | None = None
+    note: str | None = None
+    run_a: str | None = None
+    run_b: str | None = None
+    command: list[str] | None = None
+
+
+def record_run(
+    command: list[str],
+    out_dir: str | Path,
+    fix: Fix | None = None,
+    ckpt_every: int = 1,
+    cwd: str | Path | None = None,
+    timeout: float | None = None,
+    max_steps: int | None = None,
+) -> Path:
+    """Run `command` once with recording on (and `fix` applied, if given)."""
+    out = Path(out_dir)
+    env = {k: v for k, v in os.environ.items() if k != ENV_REPLAY_RUN}
+    env.update({ENV_OUT: str(out), ENV_CKPT_EVERY: str(ckpt_every)})
+    env.pop(ENV_MAX_STEPS, None)
+    if max_steps is not None:
+        env[ENV_MAX_STEPS] = str(max_steps)
+    if fix is not None:
+        env.update(fix_env(fix, env))
+    proc = subprocess.run(
+        command, check=False, env=env, cwd=cwd, timeout=timeout, capture_output=True, text=True
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"training command failed (exit {proc.returncode}):\n{proc.stderr[-2000:]}")
+    RunStore(out).update_meta({"command": command})
+    return out
+
+
+def _probe(
+    run_a: Path, step: int, command: list[str], cwd: str | Path | None
+) -> ProbeResult:
+    """Replay the step with deterministic algorithms on (the empirical test of SPEC.md §7)."""
+    try:
+        result = replay_step(
+            run_a, step, command, cwd=cwd, env=fix_env(_DETERMINISTIC_MODE), tag=".probe"
+        )
+    except NondeterministicOpError as exc:
+        return ProbeResult(outcome="error", error_op=exc.op, message=str(exc))
+    return ProbeResult(outcome="diverges" if result.diverged else "matches")
+
+
+def verify_fix(
+    c: Classification,
+    run_a: str | Path,
+    command: list[str],
+    cwd: str | Path | None = None,
+    ckpt_every: int = 1,
+    max_steps: int | None = None,
+) -> Verification:
+    if c.cause == Cause.ENV:
+        return Verification(verified=None, method="n/a", detail="Environment causes are reported only.")
+    if c.fix is None or c.step is None:
+        return Verification(verified=None, method="n/a", detail="No automatic fix for this cause.")
+    run_a = Path(run_a)
+
+    if c.cause in _FIELD_BEHIND:
+        field = _FIELD_BEHIND[c.cause]
+        a = record_run(command, run_a / "verify" / "A", c.fix, ckpt_every, cwd, max_steps=max_steps)
+        b = record_run(command, run_a / "verify" / "B", c.fix, ckpt_every, cwd, max_steps=max_steps)
+        steps_a = {r.step: r for r in RunStore(a).read_steps()}
+        steps_b = {r.step: r for r in RunStore(b).read_steps()}
+        common = sorted(steps_a.keys() & steps_b.keys())
+        bad = [s for s in common if getattr(steps_a[s], field) != getattr(steps_b[s], field)]
+        return Verification(
+            verified=bool(common) and not bad,
+            method="rerun both runs with the fix",
+            detail=(
+                f"{field} matches at all {len(common)} steps."
+                if common and not bad
+                else f"{field} still differs at steps {bad[:5]}."
+            ),
+        )
+
+    probe = c.probe if c.fix == _DETERMINISTIC_MODE else None
+    if probe is None:
+        try:
+            result = replay_step(
+                run_a, c.step, command, cwd=cwd, env=fix_env(c.fix), tag=".fixed"
+            )
+            probe = ProbeResult(outcome="diverges" if result.diverged else "matches")
+        except NondeterministicOpError as exc:
+            probe = ProbeResult(outcome="error", error_op=exc.op, message=str(exc))
+    if probe.outcome == "matches":
+        return Verification(
+            verified=True,
+            method="replay the step twice with the fix",
+            detail="The two replays are bitwise identical.",
+        )
+    if probe.outcome == "error":
+        confirmed = c.cause == Cause.ATOMIC_ACCUM
+        return Verification(
+            verified=confirmed,
+            method="replay the step twice with the fix",
+            detail=f"PyTorch raised: {probe.error_op} does not have a deterministic implementation"
+            + (", which confirms the op." if confirmed else "."),
+        )
+    return Verification(
+        verified=False,
+        method="replay the step twice with the fix",
+        detail="The replays still differ with the fix applied.",
+    )
+
+
+def diagnose(
+    run_a: str | Path,
+    run_b: str | Path,
+    command: list[str],
+    verify: bool = True,
+    cwd: str | Path | None = None,
+    max_steps: int | None = None,
+) -> Diagnosis:
+    """Compare two recorded runs, replay the divergent step if needed, classify and verify."""
+    run_a = Path(run_a)
+    cmp = compare_runs(run_a, run_b)
+    ctx = _Context(run_a=str(run_a), run_b=str(run_b), command=command)
+    if not cmp.diverged:
+        return Diagnosis(compare=cmp, **ctx.model_dump())
+    assert cmp.step is not None
+
+    replay = None
+    if cmp.needs_replay:
+        replay = replay_step(run_a, cmp.step, command, cwd=cwd)
+        if not replay.diverged:
+            return Diagnosis(
+                **ctx.model_dump(),
+                compare=cmp,
+                replay=replay,
+                note=f"The divergence at step {cmp.step} did not reproduce when the step was "
+                "replayed; it may depend on state from earlier steps or on the hardware.",
+            )
+
+    store = RunStore(run_a)
+    step = cmp.step
+    classification = classify(
+        cmp,
+        store.read_env(),
+        store.read_loaders(),
+        replay,
+        probe=lambda: _probe(run_a, step, command, cwd),
+        stack_probe=lambda seq: capture_stack(run_a, step, seq, command, cwd=cwd),
+    )
+    verification = verify_fix(classification, run_a, command, cwd, max_steps=max_steps) if verify else None
+    return Diagnosis(
+        **ctx.model_dump(),
+        compare=cmp,
+        replay=replay,
+        classification=classification,
+        verification=verification,
+    )
