@@ -1,0 +1,139 @@
+# torch-diverge
+
+**Same code, same seed, different results?** torch-diverge runs your training twice, finds the
+first step and the operation where the runs split apart, names the cause, and checks that a fix
+works by rerunning.
+
+Real output from this repo's `tests/fixtures/noisy_train.py` fixture, which injects
+non-deterministic noise into one op at step 3 (stack frames omitted, paths shortened):
+
+```text
+$ torch-diverge run tests/fixtures/noisy_train.py --steps 5 -- --noise-step 3
+Recording run A and run B of tests/fixtures/noisy_train.py ...
+Comparing runs ...
+First divergence at step 3, in noise, operation aten::add. Cause: UNKNOWN_OP. Fix not verified: replay the step twice with the fix.
+  Evidence: aten::add diverged and matched no specific rule; deterministic mode does not remove the divergence.
+  Suggested fix: Inspect the op, its module and the stack trace; try torch.use_deterministic_algorithms(True) as a generic test.
+  Fix not verified: The replays still differ with the fix applied.
+  Stack of the divergent op:
+    tests/fixtures/noisy_train.py:40 in forward
+    ...
+```
+
+For a diagnosed and verified fix on a real GPU, see [tests/gpu/README.md](tests/gpu/README.md).
+
+<!-- TODO: demo GIF (record a real `torch-diverge run` session; none has been recorded yet) -->
+
+Status: alpha, not yet on PyPI. See [Results](#results) for what has and has not been measured.
+
+## Install
+
+Until the first release, install from a checkout:
+
+```bash
+pip install -e ".[dev]"
+```
+
+Requires Python 3.10+ and PyTorch 2.x.
+
+## Use it
+
+Add two lines to your training loop. They do nothing unless torch-diverge started the process.
+
+```python
+import torch_diverge as td
+
+td.auto(model=model, optimizer=optimizer)           # once, after building both
+for step, batch in enumerate(loader):
+    with td.step(step, batch=batch):                # records fingerprints around one step
+        loss = model(batch).loss
+        loss.backward()
+        optimizer.step(); optimizer.zero_grad()
+```
+
+Then run the script twice and diagnose, in one command (arguments for your script go after `--`):
+
+```bash
+torch-diverge run train.py --steps 30 --out runs -- --lr 0.01
+```
+
+This writes `runs/A`, `runs/B`, `runs/diagnosis.json` and `runs/report.html`, and exits 1 if the
+runs diverge (0 if they are bitwise identical, 2 on an error).
+
+| Command | What it does |
+|---|---|
+| `torch-diverge run SCRIPT [--steps N] [--ckpt-every K] [--out DIR] -- ARGS` | record twice, compare, replay, classify, verify, report |
+| `torch-diverge compare runs/A runs/B` | compare two recorded runs (coarse level) |
+| `torch-diverge replay runs/ --step 7` | replay one step twice and find the first divergent op |
+| `torch-diverge report runs/ [--html FILE]` | show the saved diagnosis and write the HTML report |
+
+### In pytest
+
+```python
+@pytest.mark.reproducible(steps=10)
+def test_training_is_deterministic():
+    ...  # seed everything, call td.auto(...) and wrap each step in td.step(...)
+```
+
+The test body runs twice in-process. A failure names the first divergent step and, when it can,
+the cause (ENV, DATA or SEEDING). For a divergence inside a step it points you to
+`torch-diverge run`, because finding the operation needs a script to replay.
+
+## How it works
+
+1. **Coarse pass, every step (cheap).** Hashes of the loss, batch, RNG states, parameters,
+   gradients and optimizer state, plus a checkpoint (model, optimizer, RNG, batch).
+2. **Compare.** The first step where batch, RNG, parameter or gradient hashes differ is step *k*.
+   If the environments, batches or RNG states differ at *k*, that is the cause (ENV, DATA,
+   SEEDING). Otherwise the divergence is inside the step.
+3. **Replay (expensive, one step).** Restore run A's checkpoint at *k* and run step *k* twice with
+   module hooks and an aten-level op log. Both replays start from identical state and batch, so
+   any difference is non-determinism inside the step. The first differing op is reported with
+   its module and pass (forward, backward, optimizer).
+4. **Classify and verify.** Rules map the op and environment to a cause. Where possible an
+   empirical test decides: replay with `torch.use_deterministic_algorithms(True)`. A fix is then
+   verified by rerunning with it applied.
+
+| Cause | Detected when | Fix |
+|---|---|---|
+| ENV | environment records differ | pin versions and GPU type (reported only) |
+| DATA_WORKERS | batches differ, DataLoader has workers and no worker_init_fn or generator | seed workers and the generator |
+| DATA_SHUFFLE | batches differ from step 0, shuffle without a generator | seeded generator |
+| SEEDING | RNG state differs at step start | seed everything at startup |
+| CUDNN_ALGO | divergent op is a convolution/RNN op and `cudnn.benchmark=True` | `benchmark=False`, `deterministic=True` |
+| ATOMIC_ACCUM | scatter/index accumulation op that deterministic mode fixes or PyTorch rejects | `use_deterministic_algorithms(True)` |
+| CUBLAS | matmul op, deterministic mode on, `CUBLAS_WORKSPACE_CONFIG` unset | set it to `:4096:8` |
+| UNKNOWN_OP | none of the above | the op, its module and a stack trace |
+
+## Limitations
+
+- **Overhead is real.** Recording hashes model, gradient and optimizer state every step. On a
+  small CPU model it was measured at about 2-3x step time (about 5-6x before the hashing was
+  parallelised); it has not been measured on GPU or on large models. Checkpointing less often
+  (`--ckpt-every`) helps a little and cuts disk use a lot. Details in
+  [benchmarks/results.md](benchmarks/results.md).
+- **Private API.** Op-level logging uses `TorchDispatchMode`, which is private in PyTorch. All
+  of that code is in `recorder/dispatch.py`; if it breaks on a new version the tool falls back to
+  module-level results and says so.
+- **Replay needs a script** that calls `td.auto` and `td.step`, and the batch at the replayed
+  step must match the recorded one. Models using in-place activations such as
+  `ReLU(inplace=True)` do not work with the module hooks used in replay.
+- **Heuristics.** DataLoader "seeded" means a `worker_init_fn` or generator is present, not that it
+  actually seeds anything. Backward-pass module attribution is exact for sequential models only.
+- **Divergence size** in replay comes from output statistics, not a tensor diff.
+- Some divergence comes from hardware differences and cannot be fixed; it is reported as ENV.
+
+## Results
+
+- [benchmarks/results.md](benchmarks/results.md): measured detection, localisation,
+  classification, verification and overhead numbers, and the case-study status.
+- [tests/gpu/README.md](tests/gpu/README.md): the first real-GPU run.
+
+## Future work
+
+Multi-GPU (DDP/FSDP), TPU/XLA, Apple MPS, and frameworks other than PyTorch are out of scope
+for v1. The real-repo case studies are not done yet (see the benchmark results).
+
+## License
+
+MIT, see [LICENSE](LICENSE).

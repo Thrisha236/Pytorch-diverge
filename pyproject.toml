@@ -1,0 +1,56 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "torch-diverge"
+version = "0.0.1"
+description = "A PyTorch training divergence debugger"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Ganesh Holkundi" }]
+keywords = ["pytorch", "reproducibility", "determinism", "debugging", "training"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Debuggers",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+requires-python = ">=3.10"
+dependencies = ["torch>=2.0", "numpy", "typer", "rich", "pydantic>=2", "jinja2"]
+
+[project.optional-dependencies]
+dev = ["pytest", "ruff", "mypy"]
+
+[project.scripts]
+torch-diverge = "torch_diverge.cli:app"
+
+[project.entry-points.pytest11]
+torch_diverge = "torch_diverge.pytest_plugin"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/torch_diverge"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["tests/fixtures"]
+filterwarnings = ["ignore:Full backward hook is firing:UserWarning"]
+markers = ["gpu: requires a CUDA GPU", "reproducible: torch-diverge reproducibility check"]
+
+[tool.ruff]
+line-length = 100
+extend-exclude = ["*.ipynb"]
+src = ["src", "tests"]
+
+[tool.ruff.lint.per-file-ignores]
+"benchmarks/*" = ["ISC004"]  # long report text built from adjacent string literals
+
+[tool.mypy]
+python_version = "3.10"
+ignore_missing_imports = true
