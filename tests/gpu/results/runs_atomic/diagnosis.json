@@ -1,0 +1,80 @@
+{
+  "compare": {
+    "diverged": true,
+    "step": 0,
+    "differing_fields": [
+      "param_hash",
+      "grad_hash"
+    ],
+    "cause": null,
+    "needs_replay": true,
+    "env_diff": {},
+    "steps_compared": 3,
+    "length_mismatch": null
+  },
+  "replay": {
+    "step": 0,
+    "restore_step": 0,
+    "diverged": true,
+    "first_divergent_op": {
+      "seq": 7,
+      "kind": "op",
+      "phase": "forward",
+      "module": "agg",
+      "name": "aten::index_add_",
+      "structural": false,
+      "l2_delta": 1.7721795302350074e-6,
+      "max_abs_a": 40.70363235473633,
+      "max_abs_b": 40.70363235473633
+    },
+    "first_divergent_module": {
+      "seq": 8,
+      "kind": "module",
+      "phase": "forward",
+      "module": "agg",
+      "name": "Aggregate",
+      "structural": false,
+      "l2_delta": 1.7721795302350074e-6,
+      "max_abs_a": 40.70363235473633,
+      "max_abs_b": 40.70363235473633
+    },
+    "fallback_reason": null
+  },
+  "classification": {
+    "cause": "ATOMIC_ACCUM",
+    "evidence": "aten::index_add_ is an accumulation op and the replay is bitwise identical in deterministic mode.",
+    "suggested_fix": "Call torch.use_deterministic_algorithms(True), or use a deterministic alternative for the accumulating op.",
+    "fix": {
+      "seed": 0,
+      "seed_everything": false,
+      "seed_loader_generator": false,
+      "seed_loader_workers": false,
+      "deterministic_algorithms": true,
+      "cudnn_deterministic": false,
+      "cublas_workspace_config": null
+    },
+    "step": 0,
+    "module": "agg",
+    "op": "aten::index_add_",
+    "stack": null,
+    "probe": {
+      "outcome": "matches",
+      "error_op": null,
+      "message": ""
+    }
+  },
+  "verification": {
+    "verified": true,
+    "method": "replay the step twice with the fix",
+    "detail": "The two replays are bitwise identical."
+  },
+  "note": null,
+  "run_a": "../runs_atomic/A",
+  "run_b": "../runs_atomic/B",
+  "command": [
+    "/usr/bin/python3",
+    "tests/gpu/gpu_train.py",
+    "--cause",
+    "atomic"
+  ]
+}

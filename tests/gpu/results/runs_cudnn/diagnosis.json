@@ -1,0 +1,66 @@
+{
+  "compare": {
+    "diverged": true,
+    "step": 0,
+    "differing_fields": [
+      "param_hash",
+      "grad_hash"
+    ],
+    "cause": null,
+    "needs_replay": true,
+    "env_diff": {},
+    "steps_compared": 4,
+    "length_mismatch": null
+  },
+  "replay": {
+    "step": 0,
+    "restore_step": 0,
+    "diverged": true,
+    "first_divergent_op": {
+      "seq": 64,
+      "kind": "op",
+      "phase": "backward",
+      "module": "conv1",
+      "name": "aten::convolution_backward",
+      "structural": false,
+      "l2_delta": 7.14953790614814e-12,
+      "max_abs_a": 0.001421799068339169,
+      "max_abs_b": 0.001421799068339169
+    },
+    "first_divergent_module": null,
+    "fallback_reason": null
+  },
+  "classification": {
+    "cause": "CUDNN_ALGO",
+    "evidence": "aten::convolution_backward diverged and torch.backends.cudnn.benchmark is True.",
+    "suggested_fix": "Set torch.backends.cudnn.benchmark = False and torch.backends.cudnn.deterministic = True.",
+    "fix": {
+      "seed": 0,
+      "seed_everything": false,
+      "seed_loader_generator": false,
+      "seed_loader_workers": false,
+      "deterministic_algorithms": false,
+      "cudnn_deterministic": true,
+      "cublas_workspace_config": null
+    },
+    "step": 0,
+    "module": "conv1",
+    "op": "aten::convolution_backward",
+    "stack": null,
+    "probe": null
+  },
+  "verification": {
+    "verified": true,
+    "method": "replay the step twice with the fix",
+    "detail": "The two replays are bitwise identical."
+  },
+  "note": null,
+  "run_a": "../runs_cudnn/A",
+  "run_b": "../runs_cudnn/B",
+  "command": [
+    "/usr/bin/python3",
+    "tests/gpu/gpu_train.py",
+    "--cause",
+    "cudnn"
+  ]
+}

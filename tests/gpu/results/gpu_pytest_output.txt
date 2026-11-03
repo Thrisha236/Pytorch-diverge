@@ -1,0 +1,151 @@
+{
+  "compare": {
+    "diverged": true,
+    "step": 0,
+    "differing_fields": [
+      "param_hash",
+      "grad_hash"
+    ],
+    "cause": null,
+    "needs_replay": true,
+    "env_diff": {},
+    "steps_compared": 4,
+    "length_mismatch": null
+  },
+  "replay": {
+    "step": 0,
+    "restore_step": 0,
+    "diverged": true,
+    "first_divergent_op": {
+      "seq": 7,
+      "kind": "op",
+      "phase": "forward",
+      "module": "agg",
+      "name": "aten::index_add_",
+      "structural": false,
+      "l2_delta": 1.115693066822132e-6,
+      "max_abs_a": 40.703636169433594,
+      "max_abs_b": 40.703636169433594
+    },
+    "first_divergent_module": {
+      "seq": 8,
+      "kind": "module",
+      "phase": "forward",
+      "module": "agg",
+      "name": "Aggregate",
+      "structural": false,
+      "l2_delta": 1.115693066822132e-6,
+      "max_abs_a": 40.703636169433594,
+      "max_abs_b": 40.703636169433594
+    },
+    "fallback_reason": null
+  },
+  "classification": {
+    "cause": "ATOMIC_ACCUM",
+    "evidence": "aten::index_add_ is an accumulation op and the replay is bitwise identical in deterministic mode.",
+    "suggested_fix": "Call torch.use_deterministic_algorithms(True), or use a deterministic alternative for the accumulating op.",
+    "fix": {
+      "seed": 0,
+      "seed_everything": false,
+      "seed_loader_generator": false,
+      "seed_loader_workers": false,
+      "deterministic_algorithms": true,
+      "cudnn_deterministic": false,
+      "cublas_workspace_config": null
+    },
+    "step": 0,
+    "module": "agg",
+    "op": "aten::index_add_",
+    "stack": null,
+    "probe": {
+      "outcome": "matches",
+      "error_op": null,
+      "message": ""
+    }
+  },
+  "verification": {
+    "verified": true,
+    "method": "replay the step twice with the fix",
+    "detail": "The two replays are bitwise identical."
+  },
+  "note": null,
+  "run_a": "/tmp/pytest-of-root/pytest-0/test_index_add_atomic_accumula0/A",
+  "run_b": "/tmp/pytest-of-root/pytest-0/test_index_add_atomic_accumula0/B",
+  "command": [
+    "/usr/bin/python3",
+    "/content/torch-diverge/tests/gpu/gpu_train.py",
+    "--cause",
+    "atomic",
+    "--steps",
+    "4"
+  ]
+}
+.{
+  "compare": {
+    "diverged": true,
+    "step": 0,
+    "differing_fields": [
+      "grad_hash"
+    ],
+    "cause": null,
+    "needs_replay": true,
+    "env_diff": {},
+    "steps_compared": 5,
+    "length_mismatch": null
+  },
+  "replay": {
+    "step": 0,
+    "restore_step": 0,
+    "diverged": true,
+    "first_divergent_op": {
+      "seq": 64,
+      "kind": "op",
+      "phase": "backward",
+      "module": "conv1",
+      "name": "aten::convolution_backward",
+      "structural": false,
+      "l2_delta": 5.89777705839456e-11,
+      "max_abs_a": 0.0014217993011698127,
+      "max_abs_b": 0.0014217994175851345
+    },
+    "first_divergent_module": null,
+    "fallback_reason": null
+  },
+  "classification": {
+    "cause": "CUDNN_ALGO",
+    "evidence": "aten::convolution_backward diverged and torch.backends.cudnn.benchmark is True.",
+    "suggested_fix": "Set torch.backends.cudnn.benchmark = False and torch.backends.cudnn.deterministic = True.",
+    "fix": {
+      "seed": 0,
+      "seed_everything": false,
+      "seed_loader_generator": false,
+      "seed_loader_workers": false,
+      "deterministic_algorithms": false,
+      "cudnn_deterministic": true,
+      "cublas_workspace_config": null
+    },
+    "step": 0,
+    "module": "conv1",
+    "op": "aten::convolution_backward",
+    "stack": null,
+    "probe": null
+  },
+  "verification": {
+    "verified": true,
+    "method": "replay the step twice with the fix",
+    "detail": "The two replays are bitwise identical."
+  },
+  "note": null,
+  "run_a": "/tmp/pytest-of-root/pytest-0/test_cudnn_benchmark_divergenc0/A0",
+  "run_b": "/tmp/pytest-of-root/pytest-0/test_cudnn_benchmark_divergenc0/B0",
+  "command": [
+    "/usr/bin/python3",
+    "/content/torch-diverge/tests/gpu/gpu_train.py",
+    "--cause",
+    "cudnn",
+    "--steps",
+    "5"
+  ]
+}
+..
+3 passed in 190.15s (0:03:10)

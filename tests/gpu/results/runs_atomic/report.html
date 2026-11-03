@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>torch-diverge report</title>
+<style>
+  :root { --bg:#fafafa; --fg:#1d1d1f; --muted:#6b6b72; --card:#fff; --line:#e3e3e8;
+          --ok:#1a7f37; --bad:#c62828; --warn:#9a6700; --code:#f2f2f5; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#131316; --fg:#ececf0; --muted:#9a9aa3; --card:#1c1c21; --line:#2e2e36;
+            --ok:#4ac26b; --bad:#ff6b6b; --warn:#e3b341; --code:#25252c; }
+  }
+  body { margin:0; background:var(--bg); color:var(--fg);
+         font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif; }
+  main { max-width:880px; margin:0 auto; padding:24px 16px 48px; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  h2 { font-size:13px; margin:28px 0 8px; color:var(--muted); text-transform:uppercase;
+       letter-spacing:.04em; }
+  .sub { color:var(--muted); margin:0 0 20px; overflow-wrap:anywhere; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px;
+          padding:14px 16px; margin:12px 0; }
+  .headline { font-size:17px; border-left:4px solid var(--line); }
+  .headline.ok { border-left-color:var(--ok); } .headline.bad { border-left-color:var(--bad); }
+  .headline.warn { border-left-color:var(--warn); }
+  .pill { display:inline-block; padding:1px 8px; border-radius:99px; font-size:13px;
+          border:1px solid var(--line); font-weight:600; }
+  .pill.ok { color:var(--ok); } .pill.bad { color:var(--bad); } .pill.warn { color:var(--warn); }
+  dl { display:grid; grid-template-columns:max-content 1fr; gap:4px 16px; margin:0; }
+  dt { color:var(--muted); } dd { margin:0; overflow-wrap:anywhere; }
+  code, pre { background:var(--code); border-radius:4px; font:13px ui-monospace,Consolas,monospace; }
+  code { padding:1px 5px; } pre { padding:10px 12px; overflow-x:auto; margin:8px 0 0; }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th, td { text-align:left; padding:5px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; }
+  tr.diff td { color:var(--bad); } td.num { font-variant-numeric:tabular-nums; }
+  .scroll { overflow-x:auto; }
+</style>
+</head>
+<body>
+<main>
+  <h1>torch-diverge report</h1>
+  <p class="sub"><code>/usr/bin/python3 tests/gpu/gpu_train.py --cause atomic</code></p>
+
+  <div class="card headline ok">First divergence at step 0, in agg, operation aten::index_add_. Cause: ATOMIC_ACCUM. Fix verified: replay the step twice with the fix.</div>
+
+  
+
+  
+  <h2>Where</h2>
+  <div class="card"><dl>
+    <dt>First divergent step</dt><dd>step 0</dd>
+    <dt>Differing records</dt><dd>param_hash, grad_hash</dd>
+    
+    <dt>Module</dt><dd><code>agg</code></dd>
+    
+    <dt>Operation</dt><dd><code>aten::index_add_</code></dd>
+  </dl></div>
+  
+
+  
+  <h2>Cause</h2>
+  <div class="card"><dl>
+    <dt>Cause</dt><dd><span class="pill ok">ATOMIC_ACCUM</span></dd>
+    <dt>Evidence</dt><dd>aten::index_add_ is an accumulation op and the replay is bitwise identical in deterministic mode.</dd>
+    <dt>Suggested fix</dt><dd>Call torch.use_deterministic_algorithms(True), or use a deterministic alternative for the accumulating op.</dd>
+    
+    <dt>Verification</dt>
+    <dd><span class="pill ok">Fix verified</span> 
+        The two replays are bitwise identical.
+        <br><span class="sub">replay the step twice with the fix</span></dd>
+    
+  </dl>
+  
+  </div>
+  
+
+  
+
+  
+  <h2>Steps</h2>
+  <div class="card scroll"><table>
+    <tr><th>Step</th><th>Loss A</th><th>Loss B</th><th>Differs in</th></tr>
+    
+    <tr class="diff">
+      <td class="num">0</td>
+      <td class="num">13.4168</td>
+      <td class="num">13.4168</td>
+      <td>param_hash, grad_hash</td>
+    </tr>
+    
+    <tr class="diff">
+      <td class="num">1</td>
+      <td class="num">187.918</td>
+      <td class="num">187.918</td>
+      <td>param_hash, grad_hash</td>
+    </tr>
+    
+    <tr class="diff">
+      <td class="num">2</td>
+      <td class="num">344.881</td>
+      <td class="num">344.881</td>
+      <td>param_hash, grad_hash</td>
+    </tr>
+    
+  </table></div>
+  
+</main>
+</body>
+</html>
