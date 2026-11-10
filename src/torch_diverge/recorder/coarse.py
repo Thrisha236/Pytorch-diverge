@@ -17,7 +17,12 @@ import numpy as np
 import torch
 
 from torch_diverge.env import capture_env
-from torch_diverge.fingerprint import hash_nested
+from torch_diverge.fingerprint import (
+    HASH_VERSION,
+    fingerprint_format,
+    hash_nested,
+    unhashable_marker,
+)
 from torch_diverge.store import LoaderInfo, RunStore, StepRecord
 
 ENV_OUT = "TORCH_DIVERGE_OUT"
@@ -85,19 +90,37 @@ class CoarseRecorder:
         self._recorded = 0
         self.store = RunStore(out_dir)
         self.store.write_env(capture_env())
-        self.store.update_meta({"ckpt_every": self.ckpt_every})
+        self.store.update_meta(
+            {
+                "ckpt_every": self.ckpt_every,
+                # Runs recorded with a different hash definition are never compared.
+                "fingerprint_version": HASH_VERSION,
+                "fingerprint": fingerprint_format(),
+            }
+        )
         self._loaders_written = -1
         self._in_step = False
         self._grad_hash: str | None = None
+        # Values that could not be fingerprinted: field -> why. Recording must never break the
+        # user's training, so such a value gets an "unhashable:" marker and is reported instead.
+        self._unhashable: dict[str, str] = {}
+        self._unhashable_saved = 0
         # Grads are usually zeroed inside the step, so grab them just before optimizer.step().
         optimizer.register_step_pre_hook(self._on_optimizer_step)
+
+    def _hash(self, field: str, obj: object) -> str:
+        try:
+            return hash_nested(obj)
+        except Exception as exc:  # noqa: BLE001  tracing must not crash the training run
+            self._unhashable.setdefault(field, f"{type(exc).__name__}: {exc}")
+            return unhashable_marker(exc)
 
     def _grads(self) -> list[torch.Tensor | None]:
         return [p.grad for p in self.model.parameters()]
 
     def _on_optimizer_step(self, *_: object) -> None:
         if self._in_step and self._grad_hash is None:
-            self._grad_hash = hash_nested(self._grads())
+            self._grad_hash = self._hash("grad", self._grads())
 
     @contextmanager
     def step(self, step: int, batch: object = None) -> Iterator[None]:
@@ -105,8 +128,8 @@ class CoarseRecorder:
             raise SystemExit(0)
         t0 = time.perf_counter()
         rng = capture_rng_states()
-        rng_hash = hash_nested(rng)
-        batch_hash = hash_nested(batch) if batch is not None else None
+        rng_hash = self._hash("rng", rng)
+        batch_hash = self._hash("batch", batch) if batch is not None else None
         if step % self.ckpt_every == 0:
             self.store.save_checkpoint(
                 step,
@@ -138,16 +161,18 @@ class CoarseRecorder:
         if len(_LOADERS) != self._loaders_written:
             self.store.update_meta({"dataloaders": [info.model_dump() for info in _LOADERS]})
             self._loaders_written = len(_LOADERS)
-        self.store.append_step(
-            StepRecord(
-                step=step,
-                loss=loss[0] if loss else None,
-                batch_hash=batch_hash,
-                rng_hash=rng_hash,
-                param_hash=hash_nested(self.model.state_dict()),
-                grad_hash=self._grad_hash or hash_nested(self._grads()),
-                optimizer_state_hash=hash_nested(self.optimizer.state_dict()),
-                wall_time=time.perf_counter() - t0,
-            )
+        record = StepRecord(
+            step=step,
+            loss=loss[0] if loss else None,
+            batch_hash=batch_hash,
+            rng_hash=rng_hash,
+            param_hash=self._hash("param", self.model.state_dict()),
+            grad_hash=self._grad_hash or self._hash("grad", self._grads()),
+            optimizer_state_hash=self._hash("optimizer", self.optimizer.state_dict()),
+            wall_time=time.perf_counter() - t0,
         )
+        if len(self._unhashable) != self._unhashable_saved:
+            self.store.update_meta({"unhashable": self._unhashable})
+            self._unhashable_saved = len(self._unhashable)
+        self.store.append_step(record)
         self._recorded += 1

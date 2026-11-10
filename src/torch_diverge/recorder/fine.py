@@ -86,6 +86,15 @@ class FineRecorder:
         self._calls: dict[tuple[str, str], int] = {}
         self._busy = False  # fingerprinting runs ops too; don't log the recorder's own work
 
+    @staticmethod
+    def _fingerprint(t: torch.Tensor) -> TensorFingerprint:
+        """Fingerprint `t`; a tensor that cannot be fingerprinted is recorded as such instead of
+        crashing the traced step (replay never claims a difference or a match for it)."""
+        try:
+            return fingerprint(t)
+        except Exception as exc:  # noqa: BLE001
+            return TensorFingerprint.placeholder(t, exc)
+
     def _add(
         self, kind: Literal["op", "module"], phase: Phase, module: str | None, name: str,
         tensors: list[torch.Tensor], call_index: int | None = None,
@@ -94,7 +103,7 @@ class FineRecorder:
             self.stack = _user_stack()
         self._busy = True
         try:
-            outputs = [fingerprint(t) for t in tensors]
+            outputs = [self._fingerprint(t) for t in tensors]
         finally:
             self._busy = False
         self.entries.append(

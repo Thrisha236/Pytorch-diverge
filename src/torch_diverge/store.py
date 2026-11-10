@@ -95,6 +95,13 @@ class RunStore:
             meta = {}
         self.write_meta({**meta, **updates})
 
+    def fingerprint_version(self) -> int:
+        """The hash definition this run was recorded with; runs without a stamp are format 1."""
+        try:
+            return int(self.read_meta().get("fingerprint_version", 1))
+        except FileNotFoundError:
+            return 1
+
     def read_loaders(self) -> list[LoaderInfo]:
         try:
             raw = self.read_meta().get("dataloaders", [])

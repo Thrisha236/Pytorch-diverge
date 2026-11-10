@@ -9,6 +9,7 @@ from pydantic import BaseModel, model_validator
 
 from torch_diverge.causes import Cause
 from torch_diverge.env import diff_env
+from torch_diverge.fingerprint import UNHASHABLE_PREFIX, is_unhashable
 from torch_diverge.store import RunStore, StepRecord
 
 # Fields that mark a step as divergent, in reporting order.
@@ -40,6 +41,8 @@ class CompareResult(BaseModel):
     reason: str | None = None
     steps_only_in_a: int = 0
     steps_only_in_b: int = 0
+    # Things the comparison could not see, e.g. a field that could not be fingerprinted.
+    warnings: list[str] = []
 
     @model_validator(mode="after")
     def _derive_status(self) -> CompareResult:
@@ -53,12 +56,24 @@ def exit_code(result: CompareResult) -> int:
     return _EXIT_CODES.get(result.status or ("diverged" if result.diverged else "identical"), 2)
 
 
+def _differs(x: str | None, y: str | None) -> bool:
+    """Do two recorded hashes differ? A field that could not be fingerprinted on either side is
+    unknown, not different: it never claims a divergence (it is reported as a warning instead)."""
+    if is_unhashable(x) or is_unhashable(y):
+        return False
+    return x != y
+
+
+def _differing_fields(ra: StepRecord, rb: StepRecord) -> list[str]:
+    return [f for f in COMPARED_FIELDS if _differs(getattr(ra, f), getattr(rb, f))]
+
+
 def first_divergence(a: list[StepRecord], b: list[StepRecord]) -> tuple[int, list[str]] | None:
     """First step (aligned by step number) where any compared field differs."""
     by_a = {r.step: r for r in a}
     by_b = {r.step: r for r in b}
     for step in sorted(by_a.keys() & by_b.keys()):
-        fields = [f for f in COMPARED_FIELDS if getattr(by_a[step], f) != getattr(by_b[step], f)]
+        fields = _differing_fields(by_a[step], by_b[step])
         if fields:
             return step, fields
     return None
@@ -80,10 +95,27 @@ def step_table(a: list[StepRecord], b: list[StepRecord]) -> list[StepRow]:
             step=s,
             loss_a=by_a[s].loss,
             loss_b=by_b[s].loss,
-            differing=[f for f in COMPARED_FIELDS if getattr(by_a[s], f) != getattr(by_b[s], f)],
+            differing=_differing_fields(by_a[s], by_b[s]),
         )
         for s in sorted(by_a.keys() & by_b.keys())
     ]
+
+
+_HASH_FIELDS = ("batch_hash", "rng_hash", "param_hash", "grad_hash", "optimizer_state_hash")
+
+
+def _unhashable_warnings(label: str, steps: list[StepRecord]) -> list[str]:
+    """One warning per field that held an 'unhashable:' marker: equal markers hide differences."""
+    out = []
+    for field in _HASH_FIELDS:
+        values = [v for r in steps if (v := getattr(r, field)) and v.startswith(UNHASHABLE_PREFIX)]
+        if values:
+            kinds = ", ".join(sorted({v.removeprefix(UNHASHABLE_PREFIX) for v in values}))
+            out.append(
+                f"run {label}: {field} could not be fingerprinted at {len(values)} step(s) "
+                f"({kinds}); differences there are not detected."
+            )
+    return out
 
 
 def _no_overlap_reason(set_a: set[int], set_b: set[int]) -> str:
@@ -112,7 +144,16 @@ def compare_runs(run_a: str | Path, run_b: str | Path) -> CompareResult:
         length_mismatch=(len(steps_a), len(steps_b)) if len(steps_a) != len(steps_b) else None,
         steps_only_in_a=len(set_a - set_b),
         steps_only_in_b=len(set_b - set_a),
+        warnings=_unhashable_warnings("A", steps_a) + _unhashable_warnings("B", steps_b),
     )
+    version_a, version_b = sa.fingerprint_version(), sb.fingerprint_version()
+    if version_a != version_b:
+        result.status = "incomparable"
+        result.reason = (
+            f"the runs were recorded with different fingerprint formats (A: v{version_a}, "
+            f"B: v{version_b}), so their hashes cannot be compared; record both again"
+        )
+        return result
     if not common:
         result.status, result.reason = "incomparable", _no_overlap_reason(set_a, set_b)
         return result

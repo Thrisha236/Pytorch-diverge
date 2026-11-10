@@ -109,6 +109,12 @@ the cause (ENV, DATA or SEEDING). For a divergence inside a step it points you t
 
 ## Limitations
 
+- **What a fingerprint means.** Tensors are compared by logical value, bit for bit (`+0.0` and
+  `-0.0` differ, NaN payloads differ); strides, views and device do not matter. Sparse and
+  quantized tensors are supported. Values with no defined fingerprint (nested tensors, PyTorch
+  Geometric `Data` objects, custom classes) are recorded as "unhashable" with a warning, and a
+  difference in them is **not detected**. Runs recorded before hash format 2 can neither be compared
+  with newer runs nor replayed. Full definition: [docs/fingerprint_semantics.md](docs/fingerprint_semantics.md).
 - **"Fix verified" is narrow.** For DATA_WORKERS, DATA_SHUFFLE and SEEDING it means that one
   recorded field (batch hash or RNG hash) matches in two reruns; parameters and gradients are not
   required to match, so the reruns can still differ. For op-level causes it means two replays of

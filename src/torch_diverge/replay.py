@@ -22,7 +22,13 @@ from typing import Any, Literal
 import torch
 from pydantic import BaseModel
 
-from torch_diverge.fingerprint import hash_nested
+from torch_diverge.fingerprint import (
+    HASH_VERSION,
+    UnsupportedValueError,
+    hash_nested,
+    is_unhashable,
+    unhashable_marker,
+)
 from torch_diverge.recorder.coarse import restore_rng_states
 from torch_diverge.recorder.fine import FineEntry, FineLog, FineRecorder
 from torch_diverge.store import RunStore
@@ -70,6 +76,41 @@ class ReplayResult(BaseModel):
     first_divergent_module: Divergence | None = None
     # Set when op-level logging was unavailable and only module-level results exist.
     fallback_reason: str | None = None
+    # Operation outputs that could not be fingerprinted: a difference there is not detected.
+    unhashable_outputs: int = 0
+
+
+def hash_or_marker(obj: object) -> str:
+    """Hash `obj`, or an 'unhashable:' marker if it has no fingerprint."""
+    try:
+        return hash_nested(obj)
+    except UnsupportedValueError as exc:
+        return unhashable_marker(exc)
+
+
+def verify_batch(step: int, batch: object, expected: str | None) -> None:
+    """Check that the batch reached during replay is the recorded one.
+
+    Nothing can be checked when the recording has no hash for it (the batch could not be
+    fingerprinted when it was recorded); that is skipped, not reported as a mismatch.
+    """
+    if expected is None or is_unhashable(expected):
+        return
+    actual = hash_or_marker(batch)
+    if is_unhashable(actual):
+        raise ReplayError(
+            f"the batch at step {step} cannot be fingerprinted now, so it cannot be checked "
+            "against the recording; make sure the data pipeline is the same as when recording"
+        )
+    if actual != expected:
+        raise ReplayError(
+            f"batch at step {step} differs from the recorded one, so the replay would not "
+            "start from the same inputs. Make the data order reproducible and record again."
+        )
+
+
+def count_unhashable(entries: list[FineEntry]) -> int:
+    return sum(1 for e in entries for o in e.outputs if is_unhashable(o.hash))
 
 
 def find_divergence(
@@ -84,6 +125,8 @@ def find_divergence(
         ):
             return _divergence(x, structural=True)
         for ox, oy in zip(x.outputs, y.outputs, strict=True):
+            if is_unhashable(ox.hash) or is_unhashable(oy.hash):
+                continue  # no fingerprint on one side: neither a match nor a difference
             if ox.hash != oy.hash:
                 return _divergence(
                     x, l2_delta=abs(ox.l2 - oy.l2), max_abs_a=ox.max_abs, max_abs_b=oy.max_abs
@@ -120,15 +163,11 @@ class ReplayRecorder:
         self.fine = FineRecorder(model, optimizer, stack_seq=stack_seq)
 
     def _check_batch(self, step: int, batch: object, expected: str | None) -> None:
-        if expected is not None and hash_nested(batch) != expected:
-            raise ReplayError(
-                f"batch at step {step} differs from the recorded one, so the replay would not "
-                "start from the same inputs. Make the data order reproducible and record again."
-            )
+        verify_batch(step, batch, expected)
 
     def _restore(self, batch: object) -> None:
         ckpt = self.store.load_checkpoint(self.restore_step)
-        self._check_batch(self.restore_step, batch, hash_nested(ckpt["batch"]))
+        self._check_batch(self.restore_step, batch, hash_or_marker(ckpt["batch"]))
         self.model.load_state_dict(ckpt["model"])
         self.optimizer.load_state_dict(ckpt["optimizer"])
         restore_rng_states(ckpt["rng"])
@@ -208,6 +247,14 @@ def replay_step(
     output files of such variants apart from the plain replay.
     """
     store = RunStore(run_dir)
+    version = store.fingerprint_version()
+    # Only a directory that holds a recording can be "old": an empty or missing one has nothing
+    # to refuse, and falls through to the clearer "no checkpoint" error below.
+    if (store.path / "meta.json").exists() and version != HASH_VERSION:
+        raise ReplayError(
+            f"this run was recorded with fingerprint format v{version}, but this torch-diverge "
+            f"uses v{HASH_VERSION}, so its recorded hashes cannot be checked; record the run again"
+        )
     restore = _restore_step(store, step)
     out_dir = store.path / "replay"
     out_dir.mkdir(exist_ok=True)
@@ -226,6 +273,7 @@ def replay_step(
         first_divergent_op=op,
         first_divergent_module=module,
         fallback_reason=first.fallback_reason or second.fallback_reason,
+        unhashable_outputs=max(count_unhashable(first.entries), count_unhashable(second.entries)),
     )
     (out_dir / f"step_{step:06d}{tag}.json").write_text(
         result.model_dump_json(indent=2), encoding="utf8"

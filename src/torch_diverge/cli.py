@@ -45,6 +45,8 @@ def _print_result(console: Console, r: CompareResult) -> None:
         console.print("[yellow]Environments differ:[/yellow]")
         for field, (va, vb) in r.env_diff.items():
             console.print(f"  {field}: {va!r} vs {vb!r}")
+    for warning in r.warnings:
+        console.print(f"Warning: {warning}", soft_wrap=True, markup=False, style="yellow")
     if r.status == "diverged" and r.length_mismatch:
         console.print(
             f"[yellow]Run lengths differ ({r.length_mismatch[0]} vs {r.length_mismatch[1]} "
@@ -207,6 +209,12 @@ def _print_replay(console: Console, r: ReplayResult) -> None:
     console.print(f"Replayed step {r.step} twice from the checkpoint at step {r.restore_step}.")
     if r.fallback_reason:
         console.print(f"[yellow]Module-level results only: {r.fallback_reason}[/yellow]")
+    if r.unhashable_outputs:
+        console.print(
+            f"Warning: {r.unhashable_outputs} operation output(s) could not be fingerprinted; "
+            "differences there are not detected.",
+            soft_wrap=True, markup=False, style="yellow",
+        )
     if not r.diverged:
         console.print("[green]The two replays are bitwise identical.[/green]")
         return

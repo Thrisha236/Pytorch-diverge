@@ -44,6 +44,10 @@
 
   <div class="card headline {{ state }}">{{ headline }}</div>
 
+  {% for warning in d.compare.warnings %}
+  <div class="card">Warning: {{ warning }}</div>
+  {% endfor %}
+
   {% if d.compare.env_diff %}
   <h2>Environment differences</h2>
   <div class="card"><dl>

@@ -516,6 +516,30 @@ Independent review of the diff (read-only subagent): no blocking bugs; one cosme
 `[red]` tags), one robustness point (`exit_code` on an unknown status) and several missing tests, all
 addressed above.
 
+### P1 Tensor fingerprinting correctness (done 2026-11-10, uncommitted)
+
+Spec of the result: `docs/fingerprint_semantics.md`. Hash format is now version 2.
+
+| Finding | What changed | Evidence |
+|---|---|---|
+| H-02 | Sparse (COO coalesced; CSR, CSC, BSR, BSC through their components) and quantized tensors are fingerprinted without densifying (a 10^6 x 10^6 sparse tensor is hashed in milliseconds). Nested, meta, mkldnn and wrapper subclasses raise a clear `UnsupportedTensorError`. Recorders store an `unhashable:<kind>` marker instead of crashing the training run; `compare` warns that such fields cannot be compared | tests incl. `Embedding(sparse=True)` + `SparseAdam` training |
+| H-05 | The `repr()` fallback is gone. Supported: None, bool, int (exact, unbounded), float (exact bits), complex, str, bytes, enums (with value), dtype, device, NumPy scalars and arrays, dicts, lists, tuples, sets, dataclasses. Anything else raises `UnsupportedValueError`. A change inside a large tensor held by a dataclass is now detected | tests |
+| M-01 | `fingerprint().hash` is the same definition as `hash_nested()`; shape and layout are part of it | tests incl. an independent reference implementation of the format |
+| L-01 | Leaf size is documented as part of the format; thread count and task grouping are tested to be scheduling only | tests (workers 1/2/8 x grouping 1/2/5; 300 random structures) |
+| L-02 | Complex statistics ignore non-finite elements | test |
+| L-07 | `-0.0` vs `0.0` and NaN payloads are documented and tested for float32/64/16/bf16 | tests |
+| M-15 | Runs record `fingerprint_version`; `compare` marks runs of different versions `incomparable`; `replay` refuses an older run | tests |
+| New (found by review) | Unnamed composite flags hashed equal; masked arrays, huge ints, unset dataclass fields, exotic dtypes (`int4`...), wrapper tensor subclasses and very deep nesting raised raw exceptions; `compare` reported a false DATA cause when only one run had an unhashable field; replay of a run with an unhashable batch raised the wrong exception type; the statistics needed about 4.7x the tensor size in memory | all fixed, each pinned by a test |
+
+Not done in P1 (stays open): M-12 (does hashing uninitialised `torch.empty` memory cause a false
+divergence? still unreproduced), GPU behaviour of any of this (no GPU), and the performance
+proposals beyond the hashing path (P-01, P-03, P-04).
+
+Independent checks of the diff (two read-only subagents): one adversarial tester (random structures
+against the independent reference, threads, views, lazy conjugate/negation, sparse, quantized,
+containers, mutation and global state) and one diff reviewer. Both findings lists were addressed
+above or documented as limits in section 11 of the semantics document.
+
 ## Appendix A: held-out fixture suite (design)
 
 Blind-written fixtures, never read by whoever writes classifier rules. "Real on CPU" means the

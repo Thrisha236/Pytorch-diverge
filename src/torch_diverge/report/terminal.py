@@ -56,6 +56,8 @@ def print_diagnosis(console: Console, d: Diagnosis) -> None:
         console.print("[yellow]Environments differ:[/yellow]", soft_wrap=True)
         for field, (va, vb) in cmp.env_diff.items():
             console.print(f"  {field}: {va!r} vs {vb!r}", soft_wrap=True)
+    for warning in cmp.warnings:
+        console.print(f"Warning: {warning}", soft_wrap=True, markup=False, style="yellow")
     if cmp.length_mismatch and cmp.status != "step_mismatch":
         console.print(
             f"[yellow]Run lengths differ ({cmp.length_mismatch[0]} vs {cmp.length_mismatch[1]}); "
