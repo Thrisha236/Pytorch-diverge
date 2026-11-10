@@ -125,9 +125,11 @@ def verify_fix(
         bad = [s for s in common if getattr(steps_a[s], field) != getattr(steps_b[s], field)]
         return Verification(
             verified=bool(common) and not bad,
-            method="rerun both runs with the fix",
+            method=f"rerun both runs with the fix (compared {field} only)",
             detail=(
-                f"{field} matches at all {len(common)} steps."
+                f"{field} matches at all {len(common)} steps. Parameters, gradients and the other "
+                "recorded fields were not required to match, so this does not by itself show "
+                "that the runs are reproducible."
                 if common and not bad
                 else f"{field} still differs at steps {bad[:5]}."
             ),
@@ -142,23 +144,30 @@ def verify_fix(
             probe = ProbeResult(outcome="diverges" if result.diverged else "matches")
         except NondeterministicOpError as exc:
             probe = ProbeResult(outcome="error", error_op=exc.op, message=str(exc))
+    method = "replay the step twice with the fix (one step, not a full run)"
     if probe.outcome == "matches":
         return Verification(
             verified=True,
-            method="replay the step twice with the fix",
-            detail="The two replays are bitwise identical.",
+            method=method,
+            detail="The two replays of this step are bitwise identical. A full run was not "
+            "re-checked.",
         )
     if probe.outcome == "error":
         confirmed = c.cause == Cause.ATOMIC_ACCUM
         return Verification(
             verified=confirmed,
-            method="replay the step twice with the fix",
+            method=method,
             detail=f"PyTorch raised: {probe.error_op} does not have a deterministic implementation"
-            + (", which confirms the op." if confirmed else "."),
+            + (
+                ", which confirms the op as non-deterministic. This does not show the suggested "
+                "fix works: with it enabled, training raises for this op."
+                if confirmed
+                else "."
+            ),
         )
     return Verification(
         verified=False,
-        method="replay the step twice with the fix",
+        method=method,
         detail="The replays still differ with the fix applied.",
     )
 

@@ -17,6 +17,8 @@ Each fixture runs twice and the pair is diagnosed. Expectations are the injected
 
 Localisation is scored only where a single injected op exists. "Fix check as expected" is `True` for causes with an automatic fix and `False` for the UNKNOWN_OP fixtures, whose noise survives deterministic mode by construction.
 
+"Fix verified" is the tool's own flag and is narrower than it sounds: for the data and seeding causes it checks one recorded field (batch or RNG hash), for op-level causes it checks two replays of one step, and for ATOMIC_ACCUM a PyTorch "no deterministic implementation" error also counts. In a separate check during the Phase 0 audit (not part of this measurement file) the shuffle fix made the batches match while RNG, parameters and gradients still differed at every step. See `docs/IMPROVEMENT_AUDIT.md`, finding C-02.
+
 | Case | Simulated | Step (exp / got) | Cause (exp / got) | Op, module (got) | Fix verified (exp / got) | Seconds |
 |---|---|---|---|---|---|---|
 | workers | no | 0 / 0 | DATA_WORKERS / DATA_WORKERS | -, - | True / True | 72.3 |
@@ -32,7 +34,7 @@ Localisation is scored only where a single injected op exists. "Fix check as exp
 
 ## 2. Real GPU (first run)
 
-Source: `tests/gpu/results/` (downloaded from the notebook run on Colab; the GPU model and torch/cuDNN versions were not recorded, TODO). One pair of runs per case.
+Source: `tests/gpu/results/` (downloaded from the notebook run on Colab; the GPU model and torch/cuDNN versions were not recorded, TODO). One pair of runs per case. "Fix verified" here means two replays of one step were bitwise identical with the fix applied; a full run was not re-checked.
 
 | Script | Divergence | Module | Op | Pass | Cause | Fix verified | l2 delta |
 |---|---|---|---|---|---|---|---|

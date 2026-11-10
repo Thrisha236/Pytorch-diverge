@@ -33,10 +33,12 @@ not stated here: TODO add them from the notebook's own output cells).
 
 - `atomic`: first divergence at step 0, module `agg`, op `aten::index_add_` (forward pass),
   ATOMIC_ACCUM. The replay is bitwise identical with `use_deterministic_algorithms(True)`, so the
-  fix is verified. The difference is small: |l2 delta| 1.1e-6 in the pytest run and 1.8e-6 in
+  fix is verified for that step (a full run was not re-checked). The difference is small: |l2 delta|
+  1.1e-6 in the pytest run and 1.8e-6 in
   the separate `torch-diverge run` (each run differs), on values up to about 40.7.
 - `cudnn`: first divergence at step 0, module `conv1`, op `aten::convolution_backward` (backward
   pass), CUDNN_ALGO. The replay is bitwise identical with `benchmark=False,
-  deterministic=True`, so the fix is verified. |l2 delta| 7.1e-12 on values up to 1.4e-3
+  deterministic=True`, so the fix is verified for that step (a full run was not re-checked).
+  |l2 delta| 7.1e-12 on values up to 1.4e-3
   (from the `torch-diverge run` output).
 - Each case is one pair of runs, not a statistic.
