@@ -1,0 +1,64 @@
+{
+  "machine": {
+    "date": "2026-11-03T16:29:14+05:30",
+    "platform": "Windows-11-10.0.26200-SP0",
+    "processor": "AMD64 Family 23 Model 160 Stepping 0, AuthenticAMD",
+    "cpu_count": 8,
+    "python": "3.12.10",
+    "torch": "2.15.0+cpu",
+    "torch_threads": 4,
+    "cuda_available": false
+  },
+  "model": "synthetic MLP 256-1024-1024-10, 1323018 parameters, Adam, batch 128",
+  "steps_timed": 35,
+  "repeats": 3,
+  "baseline": {
+    "median_step_ms": 35.86170000198763,
+    "min_step_ms": 32.13540000433568,
+    "max_step_ms": 43.5010999935912
+  },
+  "coarse_ckpt_every_1": {
+    "median_step_ms": 98.6583000048995,
+    "min_step_ms": 93.17200000805315,
+    "max_step_ms": 117.87119999644347,
+    "disk_bytes_per_step": 15764052.575,
+    "slowdown_x": 2.751077054334607,
+    "slowdown_min_x": 2.5980921150667453,
+    "slowdown_max_x": 3.286826893033807
+  },
+  "coarse_ckpt_every_10": {
+    "median_step_ms": 77.11399999971036,
+    "min_step_ms": 59.670000002370216,
+    "max_step_ms": 90.85860000050161,
+    "disk_bytes_per_step": 1338459.325,
+    "slowdown_x": 2.150316354089079,
+    "slowdown_min_x": 1.6638921188639417,
+    "slowdown_max_x": 2.5335831819313026
+  },
+  "legacy_hash_ckpt_every_1": {
+    "median_step_ms": 201.50229999853764,
+    "min_step_ms": 193.37960000848398,
+    "max_step_ms": 299.29870000341907,
+    "disk_bytes_per_step": 15764052.225,
+    "slowdown_x": 5.618871943811069,
+    "slowdown_min_x": 5.392371248372664,
+    "slowdown_max_x": 8.345915000873648
+  },
+  "legacy_hash_ckpt_every_10": {
+    "median_step_ms": 156.79130000353325,
+    "min_step_ms": 125.47540001105517,
+    "max_step_ms": 222.7850000053877,
+    "disk_bytes_per_step": 1338459.1,
+    "slowdown_x": 4.372110078296431,
+    "slowdown_min_x": 3.498869267327001,
+    "slowdown_max_x": 6.212337953667558
+  },
+  "fine_single_step": {
+    "plain_step_ms": 48.34169999958249,
+    "fine_step_ms": 1645.334749999165,
+    "log_entries": 120
+  },
+  "replay_two_process": {
+    "replay_step_wall_s": 21.3933326999977
+  }
+}
