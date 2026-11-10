@@ -1,8 +1,8 @@
 # torch-diverge
 
 **Same code, same seed, different results?** torch-diverge runs your training twice, finds the
-first step and the operation where the runs split apart, names the cause, and checks that a fix
-works by rerunning.
+first step and the operation where the runs split apart, names the cause, and tests a candidate
+fix by rerunning. What each rerun actually checks is stated per cause (see Limitations).
 
 Real output from this repo's `tests/fixtures/noisy_train.py` fixture, which injects
 non-deterministic noise into one op at step 3 (stack frames omitted, paths shortened):
@@ -57,8 +57,9 @@ Then run the script twice and diagnose, in one command (arguments for your scrip
 torch-diverge run train.py --steps 30 --out runs -- --lr 0.01
 ```
 
-This writes `runs/A`, `runs/B`, `runs/diagnosis.json` and `runs/report.html`, and exits 1 if the
-runs diverge (0 if they are bitwise identical, 2 on an error).
+This writes `runs/A`, `runs/B`, `runs/diagnosis.json` and `runs/report.html`. Exit codes: 0 if the
+runs are identical, 1 if they diverge or recorded different steps, 2 on an error or if they cannot
+be compared (for example a run recorded nothing because the script never called `td.auto`).
 
 | Command | What it does |
 |---|---|
@@ -91,8 +92,9 @@ the cause (ENV, DATA or SEEDING). For a divergence inside a step it points you t
    any difference is non-determinism inside the step. The first differing op is reported with
    its module and pass (forward, backward, optimizer).
 4. **Classify and verify.** Rules map the op and environment to a cause. Where possible an
-   empirical test decides: replay with `torch.use_deterministic_algorithms(True)`. A fix is then
-   verified by rerunning with it applied.
+   empirical test decides: replay with `torch.use_deterministic_algorithms(True)`. A candidate fix
+   is then tested by rerunning with it applied; the "verified" flag is narrower than it sounds (see
+   Limitations).
 
 | Cause | Detected when | Fix |
 |---|---|---|
@@ -107,6 +109,13 @@ the cause (ENV, DATA or SEEDING). For a divergence inside a step it points you t
 
 ## Limitations
 
+- **"Fix verified" is narrow.** For DATA_WORKERS, DATA_SHUFFLE and SEEDING it means that one
+  recorded field (batch hash or RNG hash) matches in two reruns; parameters and gradients are not
+  required to match, so the reruns can still differ. For op-level causes it means two replays of
+  one step match, not a full run. For ATOMIC_ACCUM, PyTorch raising its "no deterministic
+  implementation" error also counts as verified today: that confirms the operation, but it does
+  not show the suggested fix works (training would raise). A stricter result model is planned
+  (`docs/IMPROVEMENT_AUDIT.md`, finding C-02).
 - **Overhead is real.** Recording hashes model, gradient and optimizer state every step. On a
   small CPU model it was measured at about 2-3x step time (about 5-6x before the hashing was
   parallelised); it has not been measured on GPU or on large models. Checkpointing less often
