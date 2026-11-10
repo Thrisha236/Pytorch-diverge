@@ -8,7 +8,7 @@ from typing import Annotated
 import typer
 from rich.console import Console
 
-from torch_diverge.compare import CompareResult, compare_runs
+from torch_diverge.compare import CompareResult, compare_runs, exit_code
 from torch_diverge.replay import Divergence, ReplayError, ReplayResult, replay_step
 from torch_diverge.report import (
     DIAGNOSIS_FILE,
@@ -17,13 +17,13 @@ from torch_diverge.report import (
     render_html,
     save_diagnosis,
 )
-from torch_diverge.store import RunStore
+from torch_diverge.store import MissingRecordingError, RunStore
 from torch_diverge.verify import diagnose, record_run
 
 app = typer.Typer(help="Find where two PyTorch training runs diverge.")
 
 # Files that mark a directory as a run recorded by torch-diverge (safe to replace).
-_RUN_MARKERS = ("steps.jsonl", "env.json")
+_RUN_MARKERS = ("steps.jsonl", "env.json", "meta.json")
 
 
 @app.callback()
@@ -45,11 +45,22 @@ def _print_result(console: Console, r: CompareResult) -> None:
         console.print("[yellow]Environments differ:[/yellow]")
         for field, (va, vb) in r.env_diff.items():
             console.print(f"  {field}: {va!r} vs {vb!r}")
-    if r.length_mismatch:
+    if r.status == "diverged" and r.length_mismatch:
         console.print(
             f"[yellow]Run lengths differ ({r.length_mismatch[0]} vs {r.length_mismatch[1]} "
             f"steps); compared {r.steps_compared} common steps.[/yellow]"
         )
+    if r.status == "incomparable":
+        console.print(f"[red]The runs cannot be compared: {r.reason}.[/red]", soft_wrap=True)
+        return
+    if r.status == "step_mismatch":
+        console.print(
+            f"[yellow]No divergence in the {r.steps_compared} common steps, but the runs are "
+            f"not identical: they recorded different steps ({r.steps_only_in_a} only in A, "
+            f"{r.steps_only_in_b} only in B).[/yellow]",
+            soft_wrap=True,
+        )
+        return
     if not r.diverged:
         console.print(f"[green]Runs are identical over {r.steps_compared} compared steps.[/green]")
         return
@@ -64,10 +75,19 @@ def _print_result(console: Console, r: CompareResult) -> None:
 
 @app.command()
 def compare(run_a: Path, run_b: Path) -> None:
-    """Compare two recorded runs. Exits 1 if they diverge."""
-    result = compare_runs(resolve_run_dir(run_a), resolve_run_dir(run_b))
-    _print_result(Console(), result)
-    raise typer.Exit(code=1 if result.diverged else 0)
+    """Compare two recorded runs.
+
+    Exits 0 if identical, 1 if they diverge or recorded different steps, 2 if they cannot be
+    compared (nothing recorded, or no steps in common).
+    """
+    console = Console()
+    try:
+        result = compare_runs(resolve_run_dir(run_a), resolve_run_dir(run_b))
+    except MissingRecordingError as exc:
+        console.print(str(exc), soft_wrap=True, markup=False, style="red")
+        raise typer.Exit(code=2) from exc
+    _print_result(console, result)
+    raise typer.Exit(code=exit_code(result))
 
 
 def _prepare_run_dir(path: Path) -> None:
@@ -97,7 +117,8 @@ def run(
 ) -> None:
     """Run SCRIPT twice, find where the runs diverge, name the cause and verify a fix.
 
-    Writes A/, B/, diagnosis.json and report.html under --out. Exits 1 if the runs diverge.
+    Writes A/, B/, diagnosis.json and report.html under --out. Exits 0 if the runs are identical,
+    1 if they diverge or recorded different steps, 2 on an error or if they cannot be compared.
     """
     console = Console()
     command = [sys.executable, str(script), *(script_args or [])]
@@ -110,8 +131,8 @@ def run(
         record_run(command, run_b, ckpt_every=ckpt_every, max_steps=steps)
         console.print("Comparing runs ...")
         diagnosis = diagnose(run_a, run_b, command, verify=not no_verify, max_steps=steps)
-    except (ValueError, RuntimeError) as exc:
-        console.print(f"[red]{exc}[/red]", soft_wrap=True, markup=False)
+    except (ValueError, RuntimeError, MissingRecordingError) as exc:
+        console.print(str(exc), soft_wrap=True, markup=False, style="red")
         raise typer.Exit(code=2) from exc
 
     save_diagnosis(diagnosis, out / DIAGNOSIS_FILE)
@@ -119,7 +140,7 @@ def run(
     html_path.write_text(render_html(diagnosis), encoding="utf8")
     print_diagnosis(console, diagnosis)
     console.print(f"JSON: {out / DIAGNOSIS_FILE}   HTML: {html_path}", soft_wrap=True)
-    raise typer.Exit(code=1 if diagnosis.compare.diverged else 0)
+    raise typer.Exit(code=exit_code(diagnosis.compare))
 
 
 @app.command()
@@ -160,7 +181,7 @@ def replay(
     try:
         result = replay_step(run_dir, step, cmd)
     except ReplayError as exc:
-        console.print(f"[red]Replay failed:[/red] {exc}", markup=False)
+        console.print(f"Replay failed: {exc}", markup=False, style="red")
         raise typer.Exit(code=2) from exc
     _print_replay(console, result)
     raise typer.Exit(code=1 if result.diverged else 0)

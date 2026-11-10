@@ -39,13 +39,23 @@ class LoaderInfo(BaseModel):
     shuffle: bool = False
 
 
+class MissingRecordingError(FileNotFoundError):
+    """A run directory holds no recording (usually: the script never called `td.auto`)."""
+
+
 class RunStore:
+    """A run directory. Directories are created when something is written, never on read, so
+    comparing or reporting on a mistyped path leaves no stray directories behind."""
+
     def __init__(self, path: str | Path) -> None:
         self.path = Path(path)
         self.ckpt_dir = self.path / "ckpt"
-        self.ckpt_dir.mkdir(parents=True, exist_ok=True)
+
+    def _ensure_dir(self, directory: Path) -> None:
+        directory.mkdir(parents=True, exist_ok=True)
 
     def append_step(self, record: StepRecord) -> None:
+        self._ensure_dir(self.path)
         with open(self.path / "steps.jsonl", "a", encoding="utf8") as f:
             f.write(record.model_dump_json() + "\n")
 
@@ -57,12 +67,21 @@ class RunStore:
             return [StepRecord.model_validate_json(line) for line in f if line.strip()]
 
     def write_env(self, env: EnvInfo) -> None:
+        self._ensure_dir(self.path)
         (self.path / "env.json").write_text(env.model_dump_json(indent=2), encoding="utf8")
 
     def read_env(self) -> EnvInfo:
-        return EnvInfo.model_validate_json((self.path / "env.json").read_text(encoding="utf8"))
+        try:
+            text = (self.path / "env.json").read_text(encoding="utf8")
+        except FileNotFoundError as exc:
+            raise MissingRecordingError(
+                f"No recording found in {self.path} (env.json is missing). Did the script call "
+                "td.auto(model=..., optimizer=...) and wrap its training steps in td.step(...)?"
+            ) from exc
+        return EnvInfo.model_validate_json(text)
 
     def write_meta(self, meta: dict[str, Any]) -> None:
+        self._ensure_dir(self.path)
         (self.path / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf8")
 
     def read_meta(self) -> dict[str, Any]:
@@ -87,6 +106,7 @@ class RunStore:
         return self.ckpt_dir / f"ckpt_{step:06d}.pt"
 
     def save_checkpoint(self, step: int, ckpt: dict[str, Any]) -> None:
+        self._ensure_dir(self.ckpt_dir)
         torch.save(ckpt, self._ckpt_path(step))
 
     def load_checkpoint(self, step: int) -> dict[str, Any]:

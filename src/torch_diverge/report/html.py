@@ -25,6 +25,10 @@ def _rows(d: Diagnosis) -> list[StepRow]:
 
 def _state(d: Diagnosis) -> str:
     """ok / bad / warn: drives the colour of the summary."""
+    if d.compare.status == "incomparable":
+        return "bad"
+    if d.compare.status == "step_mismatch":
+        return "warn"
     if not d.compare.diverged:
         return "ok"
     verified = d.verification.verified if d.verification else None

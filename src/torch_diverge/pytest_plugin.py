@@ -92,13 +92,22 @@ def pytest_pyfunc_call(pyfuncitem: pytest.Function) -> bool | None:
         runs = {label: Path(tmp) / label for label in ("A", "B")}
         for out in runs.values():
             _run_once(pyfuncitem.obj, kwargs, out, steps, every)
-        if not RunStore(runs["A"]).read_steps():
-            pytest.fail(
-                "No training steps were recorded. Call td.auto(model=..., optimizer=...) once and "
-                "wrap each training step in `with td.step(step, batch=batch):`.",
-                pytrace=False,
-            )
+        for label, ordinal in (("A", "first"), ("B", "second")):
+            if not RunStore(runs[label]).read_steps():
+                pytest.fail(
+                    f"No training steps were recorded in the {ordinal} run. Call "
+                    "td.auto(model=..., optimizer=...) once and wrap each training step in "
+                    "`with td.step(step, batch=batch):`.",
+                    pytrace=False,
+                )
         result = compare_runs(runs["A"], runs["B"])
+    if result.status in ("incomparable", "step_mismatch"):
+        pytest.fail(
+            "Training is not reproducible: the two runs recorded different steps "
+            f"({result.steps_only_in_a} only in the first run, {result.steps_only_in_b} only in "
+            "the second). A run that stops early or takes a different path is not reproducible.",
+            pytrace=False,
+        )
     if result.diverged:
         pytest.fail(_failure_message(result), pytrace=False)
     return True

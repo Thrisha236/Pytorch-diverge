@@ -29,6 +29,14 @@ def verdict(d: Diagnosis) -> str | None:
 def headline(d: Diagnosis) -> str:
     """One-paragraph summary, in the shape of the SPEC.md §3 example."""
     cmp = d.compare
+    if cmp.status == "incomparable":
+        return f"The runs cannot be compared: {cmp.reason}."
+    if cmp.status == "step_mismatch":
+        return (
+            f"No divergence in the {cmp.steps_compared} common steps, but the runs are not "
+            f"identical: they recorded different steps ({cmp.steps_only_in_a} only in A, "
+            f"{cmp.steps_only_in_b} only in B)."
+        )
     if not cmp.diverged:
         return f"The runs are bitwise identical over {cmp.steps_compared} compared steps."
     text = f"First divergence at step {cmp.step}{_where(d)}."
@@ -48,12 +56,18 @@ def print_diagnosis(console: Console, d: Diagnosis) -> None:
         console.print("[yellow]Environments differ:[/yellow]", soft_wrap=True)
         for field, (va, vb) in cmp.env_diff.items():
             console.print(f"  {field}: {va!r} vs {vb!r}", soft_wrap=True)
-    if cmp.length_mismatch:
+    if cmp.length_mismatch and cmp.status != "step_mismatch":
         console.print(
             f"[yellow]Run lengths differ ({cmp.length_mismatch[0]} vs {cmp.length_mismatch[1]}); "
             f"compared {cmp.steps_compared} common steps.[/yellow]",
             soft_wrap=True,
         )
+    if cmp.status == "incomparable":
+        console.print(f"[bold red]{headline(d)}[/bold red]", soft_wrap=True)
+        return
+    if cmp.status == "step_mismatch":
+        console.print(f"[yellow]{headline(d)}[/yellow]", soft_wrap=True)
+        return
     if not cmp.diverged:
         console.print(f"[green]{headline(d)}[/green]", soft_wrap=True)
         return
