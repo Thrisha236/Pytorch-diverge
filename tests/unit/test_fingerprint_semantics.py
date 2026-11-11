@@ -86,9 +86,9 @@ def test_hash_matches_the_documented_format(t: torch.Tensor) -> None:
 
 
 def test_format_metadata() -> None:
-    assert HASH_VERSION == 2
+    assert HASH_VERSION == 3
     info = fingerprint_format()
-    assert info == {"version": 2, "algorithm": "blake2b-128", "leaf_bytes": CHUNK}
+    assert info == {"version": 3, "algorithm": "blake2b-128", "leaf_bytes": CHUNK}
 
 
 # ------------------------------------------------------------------ what equality ignores

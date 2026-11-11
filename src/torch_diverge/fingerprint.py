@@ -29,7 +29,11 @@ from pydantic import BaseModel
 
 # Bump when the byte-level definition below changes. Runs record it, and runs recorded with a
 # different version are never compared (their hashes mean different things).
-HASH_VERSION = 2
+#   2: first logical-value format (P1).
+#   3: bool tensors are hashed as logical values (any non-zero byte is True), the sparse COO
+#      `is_coalesced()` flag is verified instead of trusted, and sparse tensors that break their
+#      layout's invariants are rejected (P1.1).
+HASH_VERSION = 3
 
 # What the recorders store in place of a hash they could not compute. Two markers are equal, so
 # a difference in such a value cannot be detected: comparisons report it as a warning.
@@ -211,6 +215,12 @@ def _dense_tokens(parts: list[Part], c: torch.Tensor) -> torch.Tensor:
     if c.is_conj() or c.is_neg():  # materialise lazy conjugate / negation bits first
         c = c.resolve_conj().resolve_neg()
     c = c.contiguous()
+    if c.dtype == torch.bool:
+        # A bool holds one logical value; PyTorch reads any non-zero byte as True, but a view of
+        # integer data can store 2 or 255. Hash the logical value, not the stored byte.
+        raw = c.reshape(-1).view(torch.uint8)
+        if bool((raw > 1).any()):
+            c = (raw != 0).reshape(c.shape)
     try:
         data = c.reshape(-1).view(torch.uint8).numpy().data  # zero-copy memoryview
     except RuntimeError as exc:
@@ -231,24 +241,128 @@ _COMPRESSED: dict[torch.layout, tuple[str, tuple[str, str, str]]] = {
 }
 
 
+def _invalid(message: str) -> UnsupportedTensorError:
+    return UnsupportedTensorError("invalid", f"cannot fingerprint a malformed sparse tensor: {message}")
+
+
+def _coo_in_range(indices: torch.Tensor, shape: torch.Size, sparse_dim: int) -> bool:
+    if indices.numel() == 0:
+        return True
+    limits = torch.tensor(list(shape[:sparse_dim]), dtype=indices.dtype).unsqueeze(1)
+    return bool(((indices >= 0) & (indices < limits)).all())
+
+
+def _coo_is_canonical(indices: torch.Tensor) -> bool:
+    """True when the (sparse_dim, nnz) indices are strictly increasing in lexicographic order."""
+    sparse_dim, nnz = indices.shape
+    if nnz < 2:
+        return True
+    if sparse_dim == 0:
+        return False  # a scalar-shaped COO tensor holds at most one entry once coalesced
+    before, after = indices[:, :-1], indices[:, 1:]
+    differs = before != after
+    first = differs.to(torch.uint8).argmax(dim=0, keepdim=True)  # first differing dimension
+    ok = differs.any(dim=0) & (after.gather(0, first) > before.gather(0, first)).squeeze(0)
+    return bool(ok.all())
+
+
+def _coalesced(d: torch.Tensor) -> torch.Tensor:
+    try:
+        return d.coalesce()
+    except (NotImplementedError, RuntimeError) as exc:
+        raise UnsupportedTensorError(
+            "dtype", f"cannot coalesce a sparse tensor of dtype {d.dtype}: {exc}"
+        ) from exc
+
+
 def _coo_tokens(parts: list[Part], d: torch.Tensor) -> torch.Tensor:
     # Logical sparse equality: a COO tensor is hashed in its coalesced form (duplicates summed,
-    # indices sorted). Never densified.
+    # indices sorted). Never densified. The `is_coalesced()` flag is a claim made by whoever built
+    # the tensor (`is_coalesced=True` is not checked by PyTorch), so a tensor that claims to be
+    # coalesced is verified and, if it is not, coalesced like any other.
     if not d.is_coalesced():
-        d = d.coalesce()
+        d = _coalesced(d)
+        indices, values = _to_cpu(d.indices()), _to_cpu(d.values())
+        if not _coo_in_range(indices, d.shape, d.sparse_dim()):
+            raise _invalid("an index is outside the tensor's shape")
+    else:
+        indices, values = _to_cpu(d.indices()), _to_cpu(d.values())
+        if not _coo_in_range(indices, d.shape, d.sparse_dim()):
+            raise _invalid("an index is outside the tensor's shape")
+        if not _coo_is_canonical(indices):
+            d = _coalesced(torch.sparse_coo_tensor(indices, values, d.shape))
+            indices, values = d.indices(), d.values()
     header = _layout_header("sparse_coo", d) + struct.pack("<II", d.sparse_dim(), d.dense_dim())
     parts.append(_tok(b"S", header))
-    _dense_tokens(parts, _to_cpu(d.indices()))
-    return _dense_tokens(parts, _to_cpu(d.values()))
+    _dense_tokens(parts, indices)
+    return _dense_tokens(parts, values)
+
+
+def _canonical_compressed(
+    d: torch.Tensor, name: str, accessors: tuple[str, str, str]
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """The (pointers, indices, values) of a CSR/CSC/BSR/BSC tensor on the host, validated and sorted.
+
+    PyTorch does not check a compressed tensor's invariants when it is built. A pointer array that
+    is wrong, an index out of range or a repeated index within a row (or column) has no meaning and
+    is rejected. Indices stored in a different order within a row are the same tensor (the output
+    of `sparse @ sparse` has them), so they are sorted, carrying their values, before hashing.
+    """
+    pointers = _to_cpu(getattr(d, accessors[0])())
+    indices = _to_cpu(getattr(d, accessors[1])())
+    values = _to_cpu(d.values())
+    nb = pointers.dim() - 1  # batch dimensions
+    nnz = indices.shape[-1]
+    if values.shape[nb] != nnz:
+        raise _invalid("the number of values differs from the number of stored indices")
+    rows, cols = d.shape[nb], d.shape[nb + 1]
+    block = tuple(values.shape[nb + 1 : nb + 3]) if name in ("sparse_bsr", "sparse_bsc") else (1, 1)
+    by_row = name in ("sparse_csr", "sparse_bsr")  # compressed along rows
+    n_compressed = (rows // block[0]) if by_row else (cols // block[1])
+    n_plain = (cols // block[1]) if by_row else (rows // block[0])
+    batch = 1
+    for extent in pointers.shape[:-1]:
+        batch *= extent
+    c = pointers.to(torch.int64).reshape(batch, pointers.shape[-1])
+    p = indices.to(torch.int64).reshape(batch, nnz)
+    if c.shape[1] != n_compressed + 1:
+        raise _invalid("the pointer array has the wrong length for the tensor's shape")
+    if bool((c[:, 0] != 0).any()) or bool((c[:, -1] != nnz).any()):
+        raise _invalid("the pointer array must start at 0 and end at the number of stored values")
+    if bool((c[:, 1:] < c[:, :-1]).any()):
+        raise _invalid("the pointer array decreases")
+    if nnz == 0:
+        return pointers, indices, values
+    if bool(((p < 0) | (p >= n_plain)).any()):
+        raise _invalid("a stored index is outside the tensor's shape")
+    if nnz == 1:
+        return pointers, indices, values
+    starts = torch.zeros(batch, nnz + 1, dtype=torch.bool)
+    starts.scatter_(1, c[:, 1:-1], True)  # first entry of every row (or column) but the first
+    inside = ~starts[:, 1:nnz]  # entry j+1 continues the row of entry j
+    if bool(((p[:, 1:] < p[:, :-1]) & inside).any()):  # not sorted: sort within each row
+        segment = starts[:, :nnz].to(torch.int64).cumsum(dim=1)
+        by_index = p.argsort(dim=1, stable=True)
+        by_segment = segment.gather(1, by_index).argsort(dim=1, stable=True)
+        order = by_index.gather(1, by_segment)
+        p = p.gather(1, order)
+        rest = values.shape[nb + 1 :]
+        flat = values.reshape(batch, nnz, *rest)
+        flat = flat[torch.arange(batch).unsqueeze(1), order]
+        values = flat.reshape(values.shape)
+        indices = p.to(indices.dtype).reshape(indices.shape)
+    if bool(((p[:, 1:] == p[:, :-1]) & inside).any()):
+        raise _invalid("an index is stored twice in the same row or column")
+    return pointers, indices, values
 
 
 def _compressed_tokens(parts: list[Part], d: torch.Tensor) -> torch.Tensor:
     name, accessors = _COMPRESSED[d.layout]
+    pointers, indices, values = _canonical_compressed(d, name, accessors)
     parts.append(_tok(b"S", _layout_header(name, d)))
-    values = d
-    for accessor in accessors:
-        values = _dense_tokens(parts, _to_cpu(getattr(d, accessor)()))
-    return values  # the last accessor is `values`
+    _dense_tokens(parts, pointers)
+    _dense_tokens(parts, indices)
+    return _dense_tokens(parts, values)
 
 
 def _quantized_tokens(parts: list[Part], d: torch.Tensor) -> torch.Tensor:
@@ -318,6 +432,8 @@ def _array_tokens(parts: list[Part], a: np.ndarray[Any, Any]) -> None:
             "value:ndarray[object]", "cannot fingerprint a NumPy array of Python objects"
         )
     c = a if a.flags.c_contiguous else a.copy(order="C")
+    if c.dtype == np.bool_ and bool((c.view(np.uint8) > 1).any()):
+        c = c != 0  # a bool holds a logical value, as for tensors
     ident = a.dtype.str if a.dtype.names is None else str(a.dtype)
     parts.append(_tok(b"A", ident.encode() + b"\x00" + _dims(a.shape)))
     parts.append(_Leaf(c.reshape(-1).view(np.uint8).data))

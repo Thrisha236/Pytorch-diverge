@@ -52,7 +52,7 @@ def _linear_run(path: Path, batch: object, steps: int = 2) -> Path:
 def test_recorder_stamps_the_fingerprint_format(tmp_path: Path) -> None:
     run = _linear_run(tmp_path / "A", torch.ones(2))
     store = RunStore(run)
-    assert store.fingerprint_version() == HASH_VERSION == 2
+    assert store.fingerprint_version() == HASH_VERSION == 3
     assert store.read_meta()["fingerprint_version"] == HASH_VERSION
 
 
