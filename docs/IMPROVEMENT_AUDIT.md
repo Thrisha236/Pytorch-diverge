@@ -518,7 +518,7 @@ addressed above.
 
 ### P1 Tensor fingerprinting correctness (done 2026-11-10, uncommitted)
 
-Spec of the result: `docs/fingerprint_semantics.md`. Hash format is now version 2.
+Spec of the result: `docs/fingerprint_semantics.md`. Hash format was version 2 when P1 was committed and is version 3 after P1.1 (below).
 
 | Finding | What changed | Evidence |
 |---|---|---|
@@ -539,6 +539,37 @@ Independent checks of the diff (two read-only subagents): one adversarial tester
 against the independent reference, threads, views, lazy conjugate/negation, sparse, quantized,
 containers, mutation and global state) and one diff reviewer. Both findings lists were addressed
 above or documented as limits in section 11 of the semantics document.
+
+### P1.1 Fingerprint semantics hardening (done 2026-11-11, uncommitted; hash format v3)
+
+Starting point verified first: HEAD `6bd9ba2`, P1 as two commits (`de6fc1b`, `6bd9ba2`), no co-author
+trailer on any commit since `b5d1fe5`, working tree clean except the untracked
+`torch-diverge-project-review.docx` (left alone). P0.5 re-checked: C-03, H-12, M-07 (lazy mkdir) and the C-02
+wording are in and covered by 39 passing tests. **H-01 (replay runs the command stored in `meta.json`
+without confirmation) was never part of P0.5 and is still open; it is scheduled for P2.**
+
+| Open point from P1 | Decision | Format effect |
+|---|---|---|
+| Non-canonical bool bytes | A bool is a logical value: any non-zero byte hashes as True (tensors and NumPy arrays). Valid bools hash as before apart from the version tag | v3 |
+| Wrong `is_coalesced=True` | Verified: a COO tensor that claims to be coalesced but is not is coalesced like any other; out-of-range indices are rejected | v3 |
+| Sparse logical vs representation identity | Structure is identity (explicit zeros, index dtype, layout kind); invalid and redundant representations are normalised: duplicate COO entries summed, order within a compressed row sorted, malformed tensors rejected | v3 |
+| Format compatibility | `HASH_VERSION` 2 to 3. v2 runs are `incomparable` with v3 runs and cannot be replayed (existing mechanism, now tested for v2/v3) | n/a |
+| Test counts | See below | n/a |
+
+Found by the independent reviewer and fixed: my first version of the compressed check rejected
+unsorted rows, which `sparse @ sparse` produces, so real matmul outputs would have been marked
+unhashable. Unsorted rows are now sorted instead (fuzzed against a sorted reference: 0 mismatches in
+300 random products). Also fixed: NumPy bool arrays, and `coalesce()` raising on dtypes it does not
+support (now `UnsupportedTensorError`).
+
+Test-count reconciliation (collected items; a parametrised function counts once per case): P1 reported
+"108 semantics + 23 integration + 22 original". Those were collected items: 55, 23 and 16 test
+functions respectively. The unfiltered baseline before P1 was 315 collected (312 passed + 3 GPU
+deselected, after P1); P1.1 adds the 47 items of `test_fingerprint_v3.py`.
+
+Still open: GPU behaviour (not run, no GPU); PyTorch's `coalesce()` can rewrite a negative index in an
+unflagged COO tensor before it can be range-checked (reading raw indices needs a private API);
+M-12 unreproduced.
 
 ## Appendix A: held-out fixture suite (design)
 

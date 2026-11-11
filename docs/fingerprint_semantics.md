@@ -1,8 +1,17 @@
-# Fingerprint semantics (hash format v2)
+# Fingerprint semantics (hash format v3)
 
 This document defines what a torch-diverge fingerprint means. The code is
 `src/torch_diverge/fingerprint.py`; the tests that pin every statement here are
-`tests/unit/test_fingerprint_semantics.py` and `tests/unit/test_fingerprint_integration.py`.
+`tests/unit/test_fingerprint_semantics.py`, `tests/unit/test_fingerprint_integration.py` and
+`tests/unit/test_fingerprint_v3.py`.
+
+**Format history.** v1: the pre-P1 format (shape not hashed, `repr()` fallback). v2: the logical-value
+format of P1. v3 (P1.1): bool tensors are hashed as logical values, the sparse COO `is_coalesced()`
+flag is verified instead of trusted, and malformed sparse tensors are rejected. v3 changes the hash
+of some tensors and the version tag is inside every digest, so **every v3 hash differs from its v2
+hash**; runs of different versions are never compared and an old recording cannot be replayed.
+No version was published (the package is not on PyPI), but the rule is kept: a change of meaning
+is a new version.
 
 ## 1. In one paragraph
 
@@ -52,7 +61,7 @@ Dimensions are written as `ndim (uint32)` followed by each dimension as `int64`.
 
 ```
 digest = BLAKE2b-128 over:
-  TOK("V", "torch-diverge/v2/blake2b-128/leaf262144")        # version, algorithm, leaf size
+  TOK("V", "torch-diverge/v3/blake2b-128/leaf262144")        # version, algorithm, leaf size
   ...the tokens of the object (below)...
 
 dense tensor  (strided, CPU copy, lazy conj/neg resolved, made contiguous, bytes via view(uint8)):
@@ -98,11 +107,48 @@ Anything else raises `UnsupportedValueError` (section 6).
 | Kind | How it is hashed | `fingerprint()` statistics | Notes |
 |---|---|---|---|
 | Dense strided | Row-major bytes | Over the finite values | Every dtype whose bytes can be viewed: bool, int8-64, uint8-64, float16/bfloat16/32/64, float8, complex |
-| Sparse COO | Coalesced, then indices and values | Over the stored values | Never densified (tested with a 10^6 x 10^6 tensor). Equality is **logical**: an uncoalesced tensor with duplicate indices equals its coalesced form |
-| CSR, CSC, BSR, BSC | Through their stored components | Over the stored values | Stored layout, not canonicalised: unsorted columns are hashed as stored |
+| Sparse COO | Coalesced, then indices and values | Over the stored values | Never densified (tested with a 10^6 x 10^6 tensor). Equality is **logical**: an uncoalesced tensor with duplicate indices equals its coalesced form. The `is_coalesced()` flag is **verified**, not trusted (section 5.1) |
+| CSR, CSC, BSR, BSC | Through their stored components | Over the stored values | Stored structure is the identity; order within a row is not (section 5.1). Malformed tensors are rejected (`kind` `invalid`) |
 | Quantized | `int_repr` + quantization parameters | Over the dequantized values | PyTorch is deprecating these APIs (see section 11); packed `quint4x2` is hashed through its packed bytes |
 | Nested, meta, `mkldnn` | **Not supported** | n/a | Raise `UnsupportedTensorError`; see below |
 | Any other layout | **Not supported** | n/a | Raise `UnsupportedTensorError` naming the layout |
+
+### 5.1 Booleans and sparse identity (v3)
+
+- **bool.** A bool tensor holds one logical value per element. PyTorch reads any non-zero byte as
+  `True` (`view`-ing the bytes `[2, 0]` as bool gives `[True, False]`, and `.to(torch.int8)` gives
+  `[1, 0]`), so v3 hashes the logical value: bytes 2, 127 and 255 hash like 1. Tensors that hold only
+  0 and 1 (every bool PyTorch produces itself) hash exactly as in v2 apart from the version tag.
+  Costs one extra pass over a bool tensor; the tensor is never modified.
+- **COO flag.** `torch.sparse_coo_tensor(..., is_coalesced=True)` is not checked by PyTorch. v3 checks
+  that the indices of a tensor claiming to be coalesced are strictly increasing in lexicographic
+  order and, if not, coalesces them, so a wrongly flagged tensor equals the honest one. The input is
+  not changed.
+- **Index ranges.** A COO index outside the shape is rejected. For a tensor that is *not* flagged
+  coalesced, PyTorch's own `coalesce()` runs first and already merges or drops a negative index, so
+  only an out-of-range index that survives it is seen. Reading the raw indices needs the private
+  `Tensor._indices()`, which this project keeps out of this module. Malformed COO tensors are
+  outside the contract; this is a best-effort guard.
+- **Compressed layouts.** CSR/CSC/BSR/BSC are validated on the host: pointer array of the right
+  length, starting at 0, non-decreasing, ending at the number of stored values; stored indices in
+  range; no index repeated within a row (or column) of any batch item. Anything else is
+  `UnsupportedTensorError` with `kind` `invalid`. Indices stored **in a different order within a
+  row** are the same tensor: PyTorch's own `sparse @ sparse` returns them unsorted (although
+  `check_sparse_tensor_invariants` would reject them), so they are sorted, with their values or
+  blocks, before hashing, and a sorted and an unsorted tensor with the same entries are equal. This
+  replaces v2's "hashed as stored". The check is not identical to PyTorch's: on non-empty tensors it
+  rejects what PyTorch rejects except unsorted rows, which it accepts; on zero-size tensors PyTorch
+  skips its checks and this code still validates the pointer array.
+- **NumPy booleans.** A NumPy `bool_` array is normalised the same way as a bool tensor.
+- **What stays part of a sparse identity, deliberately.** The *structure* is observable (`nnz`,
+  `indices()`, an optimizer's sparse update touches stored rows only), so it is not erased:
+  an explicitly stored `0.0` differs from an absent entry; duplicates that cancel to `0.0` in COO
+  stay a stored zero after coalescing; the index dtype of a compressed tensor is part of the hash;
+  COO and CSR of the same matrix differ, and so do sparse and dense. Only *invalid* or
+  *redundant representations of the same structure* are normalised: duplicate COO entries (summed),
+  COO order and a false coalesced flag. Whether equal dense values should be equal fingerprints
+  regardless of structure was a design choice; the answer here is no, because a divergence that
+  appears only in which entries are stored is still a divergence.
 
 Unsupported-tensor errors (`UnsupportedTensorError`, a subclass of `UnsupportedValueError` and of
 `TypeError`; the `kind` attribute says why):
@@ -201,6 +247,7 @@ number was measured.
 |---|---|
 | The format and every entry point | `src/torch_diverge/fingerprint.py` |
 | Equality, invariance, format oracle, sparse, quantized, unsupported kinds, values | `tests/unit/test_fingerprint_semantics.py` (includes an independent re-implementation of the dense format) |
+| v3: bool values, COO flag, invalid sparse layouts, version refusal | `tests/unit/test_fingerprint_v3.py` |
 | Recorder safety, version stamping, warnings | `tests/unit/test_fingerprint_integration.py` |
 | Earlier tests, unchanged | `tests/unit/test_fingerprint.py` |
 
@@ -221,13 +268,11 @@ number was measured.
   cause a false divergence is an open question from the Phase 0 audit (M-12), not addressed here.
 - Hashing is by stored bits: two NumPy arrays with the same values but different byte order differ,
   and an aligned structured NumPy dtype is hashed including its padding bytes.
-- A `bool` tensor whose bytes are not 0 or 1 (possible only through a `view` from integer data) is
-  outside the contract: a strided copy normalises such bytes, a contiguous tensor keeps them, so the
-  same logical tensor can hash differently.
-- Sparse identity is the **stored** layout. A COO tensor is coalesced first, but PyTorch's
-  `is_coalesced()` flag is trusted (a tensor built with a wrong `is_coalesced=True` is hashed as
-  stored), explicit zeros are kept, and for the compressed layouts the index dtype and the order of
-  columns within a row are part of the hash, even when the dense values are equal.
+- Sparse identity is the **stored structure** (section 5.1): explicit zeros and the index dtype of a
+  compressed tensor are part of it. A negative or out-of-range index in a COO tensor that is not
+  flagged coalesced may be altered by PyTorch's `coalesce()` before the range check sees it.
+- `torch.sparse_coo_tensor(..., is_coalesced=True)` with *valid but unsorted* data is repaired; the
+  cost is one comparison pass over the indices for every tensor that claims to be coalesced.
 - Statistics and hashes of very large tensors need the whole tensor in host memory (see section 8).
 - The contract was attacked by an independent tester (random structures against the independent
   reference, many threads, views, lazy conjugate and negation, sparse, quantized, containers); the
