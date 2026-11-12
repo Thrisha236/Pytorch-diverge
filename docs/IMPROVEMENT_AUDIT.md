@@ -590,6 +590,61 @@ Not done in P2: M-11 (`sys.exit` inside the step context; P4), multiple models/o
 beyond registering them by hand, CUDA RNG restore (the code path exists but nothing ran on a GPU), and
 the minimum PyTorch version question did not need an answer because format 2 needs no allow-list.
 
+### P3 Causal divergence analysis (done 2026-11-12, uncommitted)
+
+Design and limits: `docs/architecture.md`. New: `causal.py`; input, overload, module-call and source
+capture in `recorder/fine.py` and `recorder/dispatch.py`; `ReplayResult.causal`; attribution fields
+on `Classification`; evidence chain in the terminal, `replay` and HTML output.
+
+| Finding | What changed | Evidence |
+|---|---|---|
+| M-13 | The first operation whose *output* differs is no longer reported as the origin when its inputs already differed. Operations are labelled matching / introducer candidate / propagated / unresolved, aligned by identity, with confidence and missing evidence | 45 synthetic, 23 traced-model, 5 end-to-end and 4 classifier tests |
+| M-12 | `aten::empty*` and views of unwritten memory are recorded as `uninitialized`. Hashing them made two identical runs differ: the existing `test_identical_runs_give_identical_logs` failed once inputs were also hashed | tests |
+| New | Ops that write without bumping the version counter (`_foreach_*_`, fused optimizers, batch-norm statistics, `out=`) were hidden by a version-keyed cache; found by an independent reviewer and fixed by tracking schema-declared writes | tests |
+
+Independent reviews (three read-only agents: PyTorch semantics, QA, architecture) found, and this
+phase fixed: a crash on an output-arity mismatch; quadratic time in the swap check; a false
+"swapped calls" verdict on repeated identical calls; a false introducer after a dropped or inserted
+call (alignment is now a diff on exact evidence within a group); zero-output ops reading as
+identical; the classifier trusting low-confidence candidates; stale cache hits after writes the
+version counter does not see; `out=` outputs recorded as the pre-op value; recursive-module and
+second-backward call labelling; the private `_version` access outside `dispatch.py`.
+
+Measured tracing cost: `docs/architecture.md` section 6 (CPU only). Not done: CUDA (nothing run on a
+GPU), `torch.compile`, partially written `empty` buffers, writes through NumPy views, and
+undeclared writers beyond batch norm.
+
+#### P3 follow-ups: non-tensor arguments and partially initialised buffers
+
+| Item | What changed | Evidence |
+|---|---|---|
+| Scalar and non-tensor arguments | `recorder/arguments.py` gives exact canonical text for supported values; the analysis compares them. Same tensors with a different `dim`, flag, scalar or dtype is `PROPAGATED_DIVERGENCE` (or unresolved when the shape changes), never an introducer. Unsupported objects are never compared by `repr` and make the call unresolved. Arguments are part of the evidence used to pair calls | `tests/unit/test_causal_arguments.py`: the `torch.sum(dim=...)` case, eight other operators, canonical-form tests, synthetic cases |
+| Partially initialised `torch.empty` buffers | Per-storage tracking of written byte ranges (dense writes only); partly written tensors are `partially_initialized` and not comparable, untouched ones `uninitialized`, fully written ones fingerprinted. Conservative where a write's position is unknown | `tests/unit/test_partial_init.py`: fully uninitialised, fully written, partially written, views into partial buffers, a complete write after a partial one, strided and padded cases, address reuse |
+
+Ledger of the independent reviews (three read-only agents) against the final code:
+
+| Reviewer finding | Status |
+|---|---|
+| PT-1 foreach / fused / batch-norm writes leave stale cache hits | Fixed (schema-declared writes, listed undeclared writers); test |
+| PT-2 `out=` ops record the pre-op value | Fixed; test |
+| PT-3 metadata in-place ops on `empty` record garbage | Fixed; test |
+| PT-4 writes that bypass the version counter | `.data`/dispatched writes fixed; NumPy views, `p.data = ...` assignment and C extensions remain **unseen** (documented) |
+| PT-5 recursive modules get the wrong call index | Fixed; test |
+| PT-6 `_bwd_module` stale across backward passes | Fixed per pass (backward task id); within one pass the last-visited module still owns ops until the next hook (documented) |
+| PT-7 partially written `empty` buffers hash garbage | Fixed by the coverage tracker above |
+| QA-1 crash on output-arity mismatch | Fixed; test |
+| QA-2 quadratic swap check | Fixed (bounded scan); timing test at 20,000 operations |
+| QA-3 repeated identical calls flagged as swapped | Fixed; test |
+| QA-4 / ARCH-1 / ARCH-2 shifted occurrence pairing, false introducer, cascade | Fixed (diff on exact evidence within a group, low confidence when the group has unresolved calls); tests |
+| QA-5 zero-output ops read as identical | Fixed; test |
+| QA-6 absorbed difference gives status `identical` | **By design**: status describes outputs; a note says inputs differed. Documented |
+| QA-7 B-only timeline under reordering | Fixed (low confidence); test |
+| ARCH-3 classifier uses low-confidence candidates | Fixed (high/medium only); tests |
+| ARCH-4 backward "call N" label | Fixed ("backward visit N") |
+| ARCH-5 confidence gaps | Propagation before the candidate and same-group unresolved calls now lower it; `none` still means both "identical" and "no claim" (documented) |
+| ARCH-6 private API outside `dispatch.py`; `causal.py` imports `recorder.fine` | `_version` moved to `dispatch.py`. The import is **kept**: the data classes depend on `fingerprint.py`, which imports torch anyway (documented) |
+| ARCH-7 wording and markup | Fixed |
+
 ## Appendix A: held-out fixture suite (design)
 
 Blind-written fixtures, never read by whoever writes classifier rules. "Real on CPU" means the

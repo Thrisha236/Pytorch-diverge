@@ -1,0 +1,172 @@
+# Architecture
+
+How torch-diverge turns two training runs into a diagnosis, and where each piece lives. Status of
+the design is stated per part; nothing here has been run on a GPU except where `tests/gpu` says so.
+
+## 1. The workflow
+
+```
+ your script (td.auto + td.step)
+        |  run twice (CLI: torch-diverge run)
+        v
+ [1 coarse recorder]  per step: fingerprints of batch, RNG, parameters+buffers, gradients,
+        |             optimizer state, registered state, loss  + a checkpoint before the step
+        v
+ [2 compare]          first step where a recorded field differs (or ENV / DATA / SEEDING decides)
+        v
+ [3 replay]           restore the checkpoint, run the step twice with operation tracing
+        v
+ [4 causal analysis]  align the two traces, separate the introducer from propagation
+        v
+ [5 classify + verify] name a cause from rules and an experiment, test a candidate fix by rerunning
+        v
+ [6 report]           terminal, JSON, self-contained HTML
+```
+
+| Part | Module | Notes |
+|---|---|---|
+| Fingerprints | `fingerprint.py` | One definition, format v3: [fingerprint_semantics.md](fingerprint_semantics.md) |
+| Run storage and checkpoints | `store.py`, `checkpoint.py`, `state.py` | Format 2, registered state: [state_and_checkpoints.md](state_and_checkpoints.md) |
+| Coarse recorder | `recorder/coarse.py` | Cheap per-step records, optimizer hook, DataLoader probe |
+| Operation tracing | `recorder/fine.py`, `recorder/dispatch.py` | Only for the replayed step. Private PyTorch API lives in `dispatch.py` |
+| Comparison | `compare.py` | Status (identical / diverged / step_mismatch / incomparable) and exit codes |
+| Replay | `replay.py` | Subprocess re-run of a supplied script: [security.md](security.md) |
+| Causal analysis | `causal.py` | Section 3 |
+| Classification and verification | `classify.py`, `verify.py`, `fixes.py` | Rules plus a deterministic-mode experiment |
+| Reports | `report/` | Terminal, JSON (`diagnosis.json`), HTML |
+
+## 2. What the tracer records for each operation
+
+`FineRecorder` installs module hooks and a `TorchDispatchMode` (`dispatch.op_tracing`) for one
+step. For every aten operation that returns tensors it stores a `FineEntry`:
+
+| Field | Meaning |
+|---|---|
+| `name`, `overload` | `aten::add`, `aten::add.Tensor` |
+| `phase`, `module`, `module_call` | forward / backward / optimizer; the innermost module (the parent shows as `<root>`); which call of that module it ran in (backward: which backward visit) |
+| `inputs` | Fingerprints of the tensor arguments, taken **before** the op runs, so an in-place op is not blamed on its own result |
+| `arguments` | Canonical text of the non-tensor arguments by schema name (`dim`, `keepdim`, `alpha`, dtype, ...), see below |
+| `outputs` | Fingerprints of the returned tensors |
+| `site` | The innermost Python line outside torch (forward only: a backward op has no Python line of its own) |
+
+Fingerprints carry shape, dtype, layout and the BLAKE2b hash plus magnitude statistics. Raw tensor
+data is never stored.
+
+Three properties of the tracer matter for correctness:
+
+- **Non-tensor arguments.** Two calls with the same tensors but a different `dim`, `keepdim`,
+  scalar or dtype are not one operation that produced different results. Supported values (None,
+  bool, int, float as its exact bits, complex, str, dtype, device, layout, memory format, and lists
+  or tuples of those) get an exact canonical text; arbitrary objects are never compared by
+  `repr`: they are recorded as `unsupported:<type>`, which the analysis treats as "cannot be
+  compared" (the call is unresolved), never as equal. A `torch.Generator` argument is marked and
+  left out of the comparison (its state is covered only by the per-step RNG fingerprint, and a
+  random op whose generator differs is exactly what an introducer looks like). A Python scalar such
+  as the `2.0` in `x * 2.0` reaches the tracer as an argument (`other`), not as a tensor, so
+  `x * 2.0` against `x * 3.0` is a difference in arguments. Arguments that differ while the tensors
+  match make the call
+  `PROPAGATED_DIVERGENCE` ("the operation was called differently"), never an introducer; trailing
+  default arguments are not passed to the tracer, which is the same in both runs.
+- **Uninitialised and partially initialised memory.** Memory that `empty` allocated holds whatever
+  the allocator left, which used to cause false divergences (audit M-12). The tracer keeps, per
+  such storage, the byte ranges that traced writes have covered. A tensor is then one of: *nothing
+  it shows was written* (`uninitialized`, equal on both sides by construction), *everything it
+  shows was written* (fingerprinted normally), or *part of it was written* (`partially_initialized`,
+  **not comparable**: an operation that reads it is unresolved, and the report says so). Only
+  writes through a dense tensor (a contiguous tensor or a permutation of one) add coverage, so a
+  buffer filled through strided slices (`t[:, :2].fill_(0)`) stays not comparable until a dense
+  write covers it; any write whose position is unknown makes the rest of the buffer "partial". The
+  tracker errs towards "not comparable", never towards "initialised". Writes that bypass the
+  traced operations (NumPy views of the buffer) are not seen.
+- **Fingerprint cache.** An input is usually an earlier output, so a fingerprint is reused while
+  nothing has written to the tensor. "Written" is decided by the version counter *and* by the
+  traced ops themselves: the op schema says which arguments an op writes into (`Tensor(a!)`,
+  `out=`), and a few ops that write without saying so (batch norm's running statistics) are
+  listed in `dispatch.py`. The version counter alone is not enough: `_foreach_*_`, fused
+  optimizer ops and batch norm do not bump it under a dispatch mode, and the counter of an `out=`
+  tensor only moves after the op returns. A tensor an op writes into counts as one of its
+  outputs, so an op that returns nothing (`_foreach_add_`) still has an effect on record. The cache
+  holds weak references only (a strong reference makes PyTorch add `detach` ops to the trace).
+  Writes the tracer cannot see (NumPy views of a tensor, C extensions, undeclared writers other
+  than the listed ones) can leave a stale fingerprint; `cache_fingerprints=False` recomputes every
+  fingerprint at about twice the cost.
+
+## 3. Causal analysis
+
+`causal.analyze(log_a, log_b)` aligns the operations of the two replays and labels each one.
+
+**Identity, not position.** Operations are grouped by `(phase, module, operation, module call)`.
+When both runs executed the group the same number of times, the n-th call is paired with the n-th.
+When the counts differ, a position pairing would shift every later call, so the calls are diffed
+on their exact evidence (input and output hashes) and only calls inside a stretch that differs in
+length stay unpaired ("missing in run A/B"). Paired operations must be compatible (same overload,
+number of tensors, shapes and dtypes), otherwise they are unresolved ("the runs took different
+paths here"). A non-matching pair whose inputs and outputs exactly equal those of a *different*
+call in the other run, whose own partner does not match it, is unresolved too ("execution order
+differs"): the tool does not pick between two ways of pairing them. For a shared module the
+"call" is the forward call index; in the backward pass it is the backward *visit* index, which runs
+in the opposite order.
+
+| Label | Meaning |
+|---|---|
+| `MATCHING` | outputs equal (a difference in the inputs that was absorbed is noted) |
+| `DIVERGENCE_INTRODUCER_CANDIDATE` | inputs equal, outputs differ |
+| `PROPAGATED_DIVERGENCE` | an input already differed |
+| `UNRESOLVED_ALIGNMENT` | cannot be paired confidently, or a tensor could not be fingerprinted, or inputs were not recorded |
+
+**Result.** `CausalAnalysis` holds the status (`identical`, `candidate_found`, `unresolved`,
+`no_op_trace`), the last matching operation, the first candidate and any others, the propagated
+and unresolved operations (lists capped at 25, with totals), notes, and what evidence is missing.
+
+**Confidence** is `high` when nothing is unresolved and the order of operations agrees; `medium`
+when other operations are unresolved or the order differs; `low` when an unresolved operation
+precedes the candidate, another call of the same operation in its group is unresolved (the pairing
+may be shifted), a difference was already present before it (it may be a second source), or the
+order differs and an operation exists in one run only. It is a statement about the alignment and
+the evidence, not a probability. The classifier only replaces "the first operation whose output
+differs" with the candidate at `high` or `medium` confidence.
+
+**What it cannot say.** A candidate is evidence, not proof: its inputs matched *as far as the
+tracer can see*. Scalar and other non-tensor arguments are not compared; an operation that was not
+traced, or a tensor changed behind the version counter, is invisible. If every differing operation
+already had a differing input the status is `unresolved` ("the difference entered from outside the
+traced operations", for example a parameter or a constant tensor that differs), and the classifier
+falls back to the first operation whose output differs and says so (`attribution: first_difference`).
+
+## 4. Where the result is used
+
+- `ReplayResult.causal` holds the analysis; `first_divergent_op` / `first_divergent_module` keep
+  their earlier meaning (first output difference by position) for compatibility.
+- `classify()` names the introducer candidate when there is one and records
+  `attribution`, `attribution_confidence` and `attribution_note` on the `Classification`.
+- The terminal output, `torch-diverge replay` output and the HTML report show the chain: last
+  matching operation, first candidate with its input/output fingerprints, propagated operations,
+  unresolved operations, notes and missing evidence.
+
+## 5. Not covered yet
+
+CUDA (nothing was run on a GPU), `torch.compile`, and distributed training. Data-dependent control
+flow that changes the number of calls of an operation is handled by the evidence diff, but calls
+with no exact counterpart stay unresolved and lower the confidence. When the inputs differ and the
+outputs do not (a difference absorbed, for example by a ReLU), the call is `MATCHING` and the
+analysis may report `identical` with a note; the status describes outputs. Backward operations that
+run after a module's backward hook and before the next one are attributed to the last module
+visited. `confidence: none` means both "identical" and "no claim"; read the status. A few
+limits of the recorder are also listed in the README. See
+[limitations in the README](../README.md#limitations).
+
+## 6. Measured tracing cost (CPU, this repository's `bench_trace` harness)
+
+One training step (forward, backward, SGD with momentum) traced by `FineRecorder`, medians of 15
+repeats, three interleaved rounds, torch 2.15.0+cpu on a Windows laptop; absolute times depend on
+the machine and the figures below are ratios of medians. The last two rounds were re-run after the
+non-tensor argument capture and the partial-initialisation tracker were added; the spread between
+rounds (10-30%) is larger than the cost of those additions.
+
+| Model | Untraced step | Before P3 (outputs only) | P3, default (cache on) | P3, cache off |
+|---|---|---|---|---|
+| MLP, 90 ops | 2.2-3.8 ms | 108-127 ms | 125-184 ms (about 1.0-1.5x; one slow round) | 218-270 ms (about 2x) |
+| Small CNN, 95 ops | 5.3-7.5 ms | 166-206 ms | 143-154 ms (about 0.8x: within noise of 1x) | 290-367 ms (about 1.8x) |
+
+Tracing is only ever on for the replayed step, twice. These are CPU numbers; no GPU measurement
+exists.

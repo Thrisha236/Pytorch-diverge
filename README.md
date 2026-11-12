@@ -109,7 +109,26 @@ the cause (ENV, DATA or SEEDING). For a divergence inside a step it points you t
 | CUBLAS | matmul op, deterministic mode on, `CUBLAS_WORKSPACE_CONFIG` unset | set it to `:4096:8` |
 | UNKNOWN_OP | none of the above | the op, its module and a stack trace |
 
+## Reading a diagnosis
+
+When the divergence is inside a step, the report shows an **evidence chain** from the two traced
+replays: the last operation that matched, the first *candidate introducer* (inputs equal in both
+runs, outputs differ), the operations that only *propagate* the difference (an input already
+differed), and any operation that could not be aligned. Each carries its input and output
+fingerprints, module, pass and source line where known, and the result states its confidence and
+what evidence is missing. A candidate is evidence, not proof of the root cause: if every differing
+operation already had a differing input, the report says the difference entered from outside the
+traced operations and names only the first operation whose output differs. Design:
+[docs/architecture.md](docs/architecture.md).
+
 ## Limitations
+
+- **Causal analysis** needs the operation trace (`TorchDispatchMode`, private API). It compares
+  tensor arguments and supported non-tensor arguments (dimensions, flags, scalars, dtypes); an
+  argument of an unsupported type makes the call unresolved. Writes made outside traced operations
+  (NumPy views, C extensions), partly written `torch.empty` buffers (reported as not comparable),
+  and CUDA behaviour are not covered. Operations that cannot be aligned between the two runs are
+  reported as unresolved, not guessed.
 
 - **What a fingerprint means.** Tensors are compared by logical value, bit for bit (`+0.0` and
   `-0.0` differ, NaN payloads differ); strides, views and device do not matter. Sparse and
