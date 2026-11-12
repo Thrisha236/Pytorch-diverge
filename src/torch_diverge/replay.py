@@ -53,6 +53,53 @@ class ReplayError(RuntimeError):
     pass
 
 
+_TAG = re.compile(r"[A-Za-z0-9._-]*")
+_RESERVED_ENV = ("TORCH_DIVERGE_REPLAY_", ENV_TRUST_CHECKPOINTS, "TORCH_DIVERGE_OUT")
+
+
+def _inside(path: Path, directory: Path) -> bool:
+    try:
+        path.resolve().relative_to(directory.resolve())
+    except (ValueError, OSError):
+        return False
+    return True
+
+
+def validate_command(command: object, run_dir: Path) -> list[str]:
+    """The training command to run, checked.
+
+    It must be written by the person running the replay. Whatever a run directory stores about
+    how it was recorded is information only (a directory can come from anyone), so nothing here
+    reads it. The command is run as an argument list, never through a shell.
+    """
+    if not isinstance(command, (list, tuple)) or not command:
+        raise ReplayError("the training command must be a non-empty list of arguments")
+    argv = list(command)
+    for arg in argv:
+        if not isinstance(arg, str) or not arg or "\x00" in arg:
+            raise ReplayError("every argument of the training command must be a non-empty string")
+    for arg in argv:
+        candidate = Path(arg)
+        if candidate.exists() and _inside(candidate, run_dir):
+            raise ReplayError(
+                f"{arg!r} lives inside the run directory. A run directory is data, not code: "
+                "replay only runs a script you supply from outside it."
+            )
+    return argv
+
+
+def validate_env(env: dict[str, str] | None) -> dict[str, str]:
+    """Extra environment variables for the replay processes (fixes), checked."""
+    out: dict[str, str] = {}
+    for key, value in (env or {}).items():
+        if not key or "=" in key or "\x00" in key or "\x00" in str(value):
+            raise ReplayError(f"invalid environment variable {key!r}")
+        if key.startswith(_RESERVED_ENV):
+            raise ReplayError(f"environment variable {key} is set by torch-diverge itself")
+        out[key] = str(value)
+    return out
+
+
 class NondeterministicOpError(ReplayError):
     """PyTorch refused to run an op in deterministic mode; `op` is the name it reported."""
 
@@ -321,6 +368,14 @@ def replay_step(
     TORCH_DIVERGE_TRUST_CHECKPOINTS); only use it for recordings you made yourself.
     """
     store = RunStore(run_dir)
+    if not store.path.is_dir():
+        raise ReplayError(f"{store.path} is not a run directory")
+    if isinstance(step, bool) or not isinstance(step, int) or step < 0:
+        raise ReplayError("the step must be a non-negative integer")
+    if not _TAG.fullmatch(tag):
+        raise ReplayError(f"invalid tag {tag!r}")
+    command = validate_command(command, store.path)
+    env = validate_env(env)
     version = store.fingerprint_version()
     # Only a directory that holds a recording can be "old": an empty or missing one has nothing
     # to refuse, and falls through to the clearer "no checkpoint" error below.
@@ -378,6 +433,8 @@ def capture_stack(
 ) -> list[str] | None:
     """Python stack of the op with sequence number `seq` during a replay of `step`."""
     store = RunStore(run_dir)
+    command = validate_command(command, store.path)
+    env = validate_env(env)
     out = store.path / "replay"
     out.mkdir(exist_ok=True)
     log = _run_once(

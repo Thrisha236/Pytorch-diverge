@@ -167,11 +167,16 @@ def report(
 def replay(
     run_dir: Path,
     step: Annotated[int, typer.Option("--step", help="Step to replay (usually the first one).")],
-    command: Annotated[list[str] | None, typer.Argument(help="Training command, after `--`.")] = None,
-    yes: Annotated[
-        bool,
-        typer.Option("--yes", "-y", help="Run the command recorded with the run without asking."),
-    ] = False,
+    command: Annotated[
+        list[str] | None,
+        typer.Argument(help="Arguments for --script, or a whole training command, after `--`."),
+    ] = None,
+    script: Annotated[
+        Path | None,
+        typer.Option(
+            "--script", help="The training script to replay (required unless a command is given)."
+        ),
+    ] = None,
     trust_checkpoints: Annotated[
         bool,
         typer.Option(
@@ -183,24 +188,33 @@ def replay(
 ) -> None:
     """Replay one step of a recorded run twice and find the first divergent operation.
 
-    RUN_DIR is a run directory or the runs/ directory written by `run`. The training command
-    defaults to the one recorded with the run. Exits 1 if the two replays diverge.
+    RUN_DIR is a run directory or the runs/ directory written by `run`. You must supply the
+    training script (`--script train.py -- <script args>`) or a full command after `--`: the
+    command stored in a run directory is information only and is never executed, because a
+    run directory can come from anyone. Exits 1 if the two replays diverge.
     """
     console = Console()
     run_dir = resolve_run_dir(run_dir)
-    cmd = command or _recorded_command(run_dir)
+    if script is not None:
+        if not script.is_file():
+            console.print(f"The script {script} does not exist.", markup=False, style="red")
+            raise typer.Exit(code=2)
+        cmd = [sys.executable, str(script.resolve()), *(command or [])]
+    else:
+        cmd = command or []
     if not cmd:
-        console.print("[red]No training command given and none recorded for this run.[/red]")
-        raise typer.Exit(code=2)
-    if not command and not yes:
-        # The recorded command comes from the run directory, which may have been sent by someone
-        # else: show it, and do not run it unless the user says so.
-        console.print("This run records the training command:", markup=False)
-        console.print("  " + " ".join(cmd), soft_wrap=True, markup=False, highlight=False)
         console.print(
-            "Replay would run it twice. Pass --yes to run the recorded command, or give your own "
-            "command after `--`.",
+            "Replay needs the training script, which you must supply: the command recorded in a "
+            "run directory is never executed.",
             soft_wrap=True, markup=False, style="red",
+        )
+        recorded = _recorded_command(run_dir)
+        if recorded:
+            console.print("Recorded for information only:", markup=False)
+            console.print("  " + " ".join(recorded), soft_wrap=True, markup=False, highlight=False)
+        console.print(
+            "Use: torch-diverge replay RUN_DIR --step N --script train.py -- <script args>",
+            soft_wrap=True, markup=False,
         )
         raise typer.Exit(code=2)
     try:

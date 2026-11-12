@@ -20,7 +20,6 @@ from typing import Any
 import numpy as np
 import pytest
 import torch
-from typer.testing import CliRunner
 
 import torch_diverge as td
 from torch_diverge.checkpoint import (
@@ -30,7 +29,6 @@ from torch_diverge.checkpoint import (
     encode_rng,
     is_safe,
 )
-from torch_diverge.cli import app
 from torch_diverge.compare import compare_runs
 from torch_diverge.env import capture_env
 from torch_diverge.fingerprint import HASH_VERSION, hash_nested
@@ -511,45 +509,3 @@ def test_data_classification_lists_what_is_known_and_unknown() -> None:
     c = classify(cmp, capture_env(), loaders)
     assert "generator present" in c.evidence and "not verified" in c.evidence
     assert "seed behaviour" in c.evidence
-
-
-# ------------------------------------------------------------------ replay runs a recorded command
-
-
-def _run_with_recorded_command(tmp_path: Path) -> tuple[Path, Path]:
-    marker = tmp_path / "ran.txt"
-    run = tmp_path / "run"
-    RunStore(run).write_meta(
-        {"fingerprint_version": HASH_VERSION, "checkpoint_format": CHECKPOINT_FORMAT,
-         "command": [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('x')"]}
-    )
-    return run, marker
-
-
-def test_replay_does_not_run_a_recorded_command_without_confirmation(tmp_path: Path) -> None:
-    run, marker = _run_with_recorded_command(tmp_path)
-    res = CliRunner().invoke(app, ["replay", str(run), "--step", "0"])
-    assert res.exit_code == 2
-    assert "--yes" in res.output and "-c" in res.output  # the command is shown
-    assert not marker.exists()
-
-
-def test_replay_runs_the_recorded_command_with_yes(tmp_path: Path) -> None:
-    run, marker = _run_with_recorded_command(tmp_path)
-    res = CliRunner().invoke(app, ["replay", str(run), "--step", "0", "--yes"])
-    # There is no checkpoint, so the replay stops before the command runs; it got past the prompt.
-    assert "--yes" not in res.output.replace("Pass --yes", "") and "checkpoint" in res.output
-    assert not marker.exists()
-
-
-def test_replay_trusts_a_command_typed_on_the_command_line(tmp_path: Path) -> None:
-    run, _ = _run_with_recorded_command(tmp_path)
-    res = CliRunner().invoke(
-        app, ["replay", str(run), "--step", "0", "--", sys.executable, "-c", "pass"]
-    )
-    assert "--yes" not in res.output  # no prompt: the user wrote this command
-
-
-def test_trust_checkpoints_is_an_explicit_option(tmp_path: Path) -> None:
-    res = CliRunner().invoke(app, ["replay", "--help"])
-    assert "--trust-checkpoints" in res.output and "--yes" in res.output

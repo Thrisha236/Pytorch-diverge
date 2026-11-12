@@ -211,4 +211,10 @@ class RunStore:
         return out
 
     def checkpoint_steps(self) -> list[int]:
-        return sorted(int(p.stem.split("_")[1]) for p in self.ckpt_dir.glob("ckpt_*.pt"))
+        """Steps that have a checkpoint; files whose names are not `ckpt_<digits>.pt` are ignored."""
+        steps = []
+        for p in self.ckpt_dir.glob("ckpt_*.pt"):
+            digits = p.stem.removeprefix("ckpt_")
+            if digits.isascii() and digits.isdigit() and p.is_file():
+                steps.append(int(digits))
+        return sorted(steps)

@@ -72,9 +72,12 @@ def test_run_localises_op_level_divergence(noisy) -> None:  # type: ignore[no-un
     assert data["classification"]["op"] == "aten::add" and data["classification"]["module"] == "noise"
 
 
-def test_replay_uses_recorded_command_and_runs_dir(noisy) -> None:  # type: ignore[no-untyped-def]
+def test_replay_runs_the_supplied_script_and_resolves_runs_dir(noisy) -> None:  # type: ignore[no-untyped-def]
+    # The script is now supplied by the user: the command stored in a run directory is never run.
     out, _ = noisy
-    res = CliRunner().invoke(app, ["replay", str(out), "--step", "1"])  # parent dir, no command
+    res = CliRunner().invoke(
+        app, ["replay", str(out), "--step", "1", "--script", NOISY, "--", "--noise-step", "1"]
+    )  # parent dir of run A
     assert res.exit_code == 1, res.output
     assert "aten::add" in res.output
 
