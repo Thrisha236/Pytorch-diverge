@@ -75,10 +75,10 @@ record them again. Comparing them is unaffected.
   recording did (audit M-10). The check assumes parameters change only inside `td.step`.
 - **Hooks.** `CoarseRecorder.close()` removes the optimizer hook; a second `td.auto()` closes the
   first recorder (audit M-08).
-- **`torch-diverge replay` asks before running a recorded command** (audit H-01). A run directory
-  can come from someone else, and its `meta.json` holds the command line. Without `--yes` the
-  command is shown and nothing runs (exit 2). A command typed after `--` is the user's own and
-  needs no confirmation.
+- **`torch-diverge replay` never runs a stored command** (audit H-01). A run directory can come
+  from someone else, and its `meta.json` holds a command line. That command is information only:
+  replay needs a script you supply (`--script train.py -- <args>`, or a full command after `--`).
+  See [security.md](security.md).
 
 ## 5. DataLoader diagnosis
 

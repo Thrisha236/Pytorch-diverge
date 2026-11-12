@@ -583,7 +583,7 @@ Spec of the result: `docs/state_and_checkpoints.md`.
 | H-04 | Optimizer-state fingerprint, registered-state fingerprint and loss are compared. A NaN/inf loss is now kept in `steps.jsonl` (it was written as `null`) | tests |
 | M-10 | Replay checks the state before the target step against the recording and between the two replays (`pre_step_state`); diagnoses carry a note | end-to-end tests incl. a noisy step between checkpoint and target |
 | M-08 | `CoarseRecorder.close()`; a second `td.auto()` closes the first recorder | tests |
-| H-01 | `replay` shows the recorded command and runs it only with `--yes`; a command typed after `--` is trusted | CLI tests |
+| H-01 | `replay` no longer executes the command stored in `meta.json` (shown as information only); the user supplies `--script` or a command after `--`. A first version with a `--yes` prompt was replaced because a prompt is not a security boundary. Commands, environment, tags, steps and paths are validated; scripts inside the run directory are refused | `tests/unit/test_replay_security.py` |
 | DataLoader wording | Loaders are described as generator/hook present or absent, seed behaviour not verified | tests |
 
 Not done in P2: M-11 (`sys.exit` inside the step context; P4), multiple models/optimizers (GANs)

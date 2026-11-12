@@ -67,7 +67,7 @@ be compared (for example a run recorded nothing because the script never called 
 |---|---|
 | `torch-diverge run SCRIPT [--steps N] [--ckpt-every K] [--out DIR] -- ARGS` | record twice, compare, replay, classify, verify, report |
 | `torch-diverge compare runs/A runs/B` | compare two recorded runs (coarse level) |
-| `torch-diverge replay runs/ --step 7 [--yes]` | replay one step twice and find the first divergent op; shows the recorded command and needs `--yes` to run it (or give your own after `--`) |
+| `torch-diverge replay runs/ --step 7 --script train.py -- ARGS` | replay one step twice and find the first divergent op; you supply the script, the command stored in a run directory is never executed |
 | `torch-diverge report runs/ [--html FILE]` | show the saved diagnosis and write the HTML report |
 
 ### In pytest
