@@ -37,5 +37,6 @@ def _state(d: Diagnosis) -> str:
 
 def render_html(d: Diagnosis) -> str:
     return _env.get_template("report.html.j2").render(
-        d=d, headline=headline(d), verdict=verdict(d), state=_state(d), rows=_rows(d)
+        d=d, headline=headline(d), verdict=verdict(d), state=_state(d), rows=_rows(d),
+        causal=d.replay.causal if d.replay else None,
     )

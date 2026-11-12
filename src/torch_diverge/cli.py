@@ -8,6 +8,7 @@ from typing import Annotated
 import typer
 from rich.console import Console
 
+from torch_diverge.causal import format_chain
 from torch_diverge.compare import CompareResult, compare_runs, exit_code
 from torch_diverge.replay import Divergence, ReplayError, ReplayResult, replay_step
 from torch_diverge.report import (
@@ -267,6 +268,9 @@ def _print_replay(console: Console, r: ReplayResult) -> None:
     if not r.diverged:
         console.print("[green]The two replays are bitwise identical.[/green]")
         return
+    if r.causal and r.causal.status != "no_op_trace":
+        for line in format_chain(r.causal):
+            console.print(line, soft_wrap=True, markup=False, highlight=False)
     if r.first_divergent_op:
         console.print(f"[red]First divergent op:[/red] {_where(r.first_divergent_op)}")
     if r.first_divergent_module:

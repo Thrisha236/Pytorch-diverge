@@ -22,6 +22,7 @@ from typing import Any, Literal
 import torch
 from pydantic import BaseModel
 
+from torch_diverge.causal import CausalAnalysis, analyze
 from torch_diverge.checkpoint import CHECKPOINT_FORMAT, UnsafeStateError
 from torch_diverge.fingerprint import (
     HASH_VERSION,
@@ -137,6 +138,8 @@ class ReplayResult(BaseModel):
     # restored checkpoint and the target run unlogged, so non-determinism there would otherwise
     # be blamed on the target step.
     pre_step_state: PreStepState = "unknown"
+    # Which operation introduced the difference and which only carried it (causal.py).
+    causal: CausalAnalysis | None = None
 
 
 def hash_or_marker(obj: object) -> str:
@@ -415,6 +418,7 @@ def replay_step(
         fallback_reason=first.fallback_reason or second.fallback_reason,
         unhashable_outputs=max(count_unhashable(first.entries), count_unhashable(second.entries)),
         pre_step_state=_pre_step_state(first, second),
+        causal=analyze(first.entries, second.entries),
     )
     (out_dir / f"step_{step:06d}{tag}.json").write_text(
         result.model_dump_json(indent=2), encoding="utf8"

@@ -68,6 +68,13 @@ class Classification(BaseModel):
     op: str | None = None
     stack: list[str] | None = None
     probe: ProbeResult | None = None
+    # How the operation was chosen. "introducer_candidate": the causal analysis found an operation
+    # whose inputs matched and outputs differed. "first_difference": the first operation with a
+    # differing output, which may only be carrying a difference that entered elsewhere (or the
+    # trace could not tell). None: no operation was named.
+    attribution: str | None = None
+    attribution_confidence: str | None = None
+    attribution_note: str | None = None
 
 
 _NONDETERMINISTIC = re.compile(r"(\w+) does not have a deterministic implementation")
@@ -159,8 +166,25 @@ def classify(
             cmp,
             module=module,
         )
-    op, module = div.name, div.module
-    where = {"module": module, "op": op}
+    op, module, seq = div.name, div.module, div.seq
+    attribution, confidence, attribution_note = _attribution(replay)
+    candidate = replay.causal.first_candidate if replay and replay.causal else None
+    if candidate is not None and confidence in ("high", "medium"):
+        # The operation whose inputs matched is a better answer than the first one whose output
+        # merely differs. At low confidence the pairing may be shifted, so it stays a note.
+        op, module = candidate.name, candidate.module
+        seq = candidate.seq_a if candidate.seq_a is not None else seq
+    elif candidate is not None:
+        attribution = "first_difference"
+        attribution_note = (
+            f"the causal analysis found a candidate ({candidate.name} in "
+            f"{candidate.module or 'no module'}) but with low confidence ({attribution_note}); "
+            "the operation named is the first whose output differs"
+        )
+    where = {
+        "module": module, "op": op, "attribution": attribution,
+        "attribution_confidence": confidence, "attribution_note": attribution_note,
+    }
 
     if _is_conv_or_rnn(op) and env_a.cudnn_benchmark:
         return _make(
@@ -192,7 +216,7 @@ def classify(
             Cause.UNKNOWN_OP,
             f"PyTorch reports that {named} has no deterministic implementation, but it is not "
             "a known accumulation op.",
-            cmp, probe=result, stack=_stack(stack_probe, div.seq), **where,
+            cmp, probe=result, stack=_stack(stack_probe, seq), **where,
         )
     if result.outcome == "matches" and _is_accumulation(op):
         return _make(
@@ -208,8 +232,25 @@ def classify(
     return _make(
         Cause.UNKNOWN_OP,
         f"{op} diverged and matched no specific rule; {note}.",
-        cmp, probe=result, stack=_stack(stack_probe, div.seq), **where,
+        cmp, probe=result, stack=_stack(stack_probe, seq), **where,
     )
+
+
+def _attribution(replay: ReplayResult | None) -> tuple[str | None, str | None, str | None]:
+    """How trustworthy the named operation is, from the causal analysis."""
+    causal = replay.causal if replay else None
+    if causal is None or causal.status == "no_op_trace":
+        return "first_difference", None, "no input evidence: the first operation whose output differs"
+    if causal.first_candidate is not None:
+        return "introducer_candidate", causal.confidence, "; ".join(causal.notes) or None
+    if causal.status == "unresolved":
+        return (
+            "first_difference",
+            "none",
+            ("no operation could be shown to introduce the difference; the operation named is the "
+             "first whose output differs and it may only carry a difference that entered elsewhere"),
+        )
+    return "first_difference", None, None
 
 
 def _stack(stack_probe: Callable[[int], list[str] | None] | None, seq: int) -> list[str] | None:

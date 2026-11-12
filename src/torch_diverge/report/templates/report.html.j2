@@ -35,6 +35,12 @@
   th { color:var(--muted); font-weight:600; }
   tr.diff td { color:var(--bad); } td.num { font-variant-numeric:tabular-nums; }
   .scroll { overflow-x:auto; }
+  .chain { margin:0; padding:0; list-style:none; }
+  .chain li { border-left:3px solid var(--line); padding:6px 12px; margin:6px 0; }
+  .chain li.intro { border-left-color:var(--bad); } .chain li.prop { border-left-color:var(--warn); }
+  .chain li.match { border-left-color:var(--ok); } .chain li.unres { border-left-color:var(--muted); }
+  .tag { font-size:12px; font-weight:600; text-transform:uppercase; letter-spacing:.03em; }
+  .hash { font:12px ui-monospace,Consolas,monospace; color:var(--muted); }
 </style>
 </head>
 <body>
@@ -69,11 +75,72 @@
   </dl></div>
   {% endif %}
 
+  {% if causal %}
+  <h2>Evidence chain</h2>
+  <div class="card">
+    {% if causal.status == 'no_op_trace' %}
+    <p>No operation trace is available, so the divergence cannot be traced to an operation.</p>
+    {% else %}
+    <p>{{ causal.aligned }} of {{ causal.ops_a }} (run A) / {{ causal.ops_b }} (run B) operations
+       were aligned by identity. Result: <b>{{ causal.status.replace('_', ' ') }}</b>, confidence
+       <b>{{ causal.confidence }}</b>. An operation-level difference is evidence, not proof of the
+       root cause.</p>
+    <ol class="chain">
+      {% if causal.last_matching %}{% set e = causal.last_matching %}
+      <li class="match"><span class="tag">Last matching operation</span><br>
+        <code>{{ e.name }}</code> in <code>{{ e.module or 'no module' }}</code>, {{ e.phase }} pass</li>
+      {% endif %}
+      {% if causal.first_candidate %}{% set e = causal.first_candidate %}
+      <li class="intro"><span class="tag">First candidate introducer</span><br>
+        <code>{{ e.name }}</code> in <code>{{ e.module or 'no module' }}</code>, {{ e.phase }} pass
+        {% if e.module_call is not none %}(call {{ e.module_call }}){% endif %}
+        {% if e.site %}<br><span class="hash">{{ e.site }}</span>{% endif %}
+        <br>Its inputs matched in both runs and its outputs differ
+        {% if e.l2_delta is not none %}(|l2 delta| {{ '%.3g' % e.l2_delta }}){% endif %}.
+        <div class="scroll"><table>
+          <tr><th>Tensor</th><th>Shape / dtype</th><th>Run A</th><th>Run B</th><th></th></tr>
+          {% for t in e.inputs %}<tr><td>input {{ t.index }}</td><td>{{ t.shape }} {{ t.dtype }}</td>
+            <td class="hash">{{ (t.hash_a or 'n/a')[:12] }}</td><td class="hash">{{ (t.hash_b or 'n/a')[:12] }}</td>
+            <td>{{ 'equal' if t.equal else ('differs' if t.equal is false else 'unknown') }}</td></tr>{% endfor %}
+          {% for t in e.outputs %}<tr{% if t.equal is false %} class="diff"{% endif %}><td>output {{ t.index }}</td>
+            <td>{{ t.shape }} {{ t.dtype }}</td>
+            <td class="hash">{{ (t.hash_a or 'n/a')[:12] }}</td><td class="hash">{{ (t.hash_b or 'n/a')[:12] }}</td>
+            <td>{{ 'equal' if t.equal else ('differs' if t.equal is false else 'unknown') }}</td></tr>{% endfor %}
+        </table></div></li>
+      {% endif %}
+      {% if causal.other_candidates %}
+      <li class="intro"><span class="tag">Other candidates</span><br>
+        {% for e in causal.other_candidates %}<code>{{ e.name }}</code> in <code>{{ e.module or 'no module' }}</code>{{ ', ' if not loop.last }}{% endfor %}</li>
+      {% endif %}
+      {% if causal.propagated_total %}
+      <li class="prop"><span class="tag">Propagated differences ({{ causal.propagated_total }})</span><br>
+        {% for e in causal.propagated[:8] %}<code>{{ e.name }}</code> ({{ e.module or 'no module' }}, {{ e.phase }}{% if e.reason %}; {{ e.reason }}{% endif %}){{ ', ' if not loop.last }}{% endfor %}
+        {% if causal.propagated_total > 8 %} and {{ causal.propagated_total - 8 }} more{% endif %}.
+        These received an input that already differed, so they may only carry the difference.</li>
+      {% endif %}
+      {% for e in causal.unresolved[:5] %}
+      <li class="unres"><span class="tag">Unresolved</span><br>
+        <code>{{ e.name }}</code> in <code>{{ e.module or 'no module' }}</code>, {{ e.phase }} pass: {{ e.reason }}</li>
+      {% endfor %}
+    </ol>
+    {% for n in causal.notes %}<p>Note: {{ n }}</p>{% endfor %}
+    {% if causal.missing_evidence %}
+    <p><b>Not available:</b></p>
+    <ul>{% for m in causal.missing_evidence %}<li>{{ m }}</li>{% endfor %}</ul>
+    {% endif %}
+    {% endif %}
+  </div>
+  {% endif %}
+
   {% if d.classification %}
   <h2>Cause</h2>
   <div class="card"><dl>
     <dt>Cause</dt><dd><span class="pill {{ state }}">{{ d.classification.cause.value }}</span></dd>
     <dt>Evidence</dt><dd>{{ d.classification.evidence }}</dd>
+    {% if d.classification.attribution_note and d.classification.attribution != 'introducer_candidate' %}
+    <dt>Caution</dt><dd>{{ d.classification.attribution_note }}.</dd>{% endif %}
+    {% if d.classification.attribution_confidence %}
+    <dt>Attribution confidence</dt><dd>{{ d.classification.attribution_confidence }}</dd>{% endif %}
     <dt>Suggested fix</dt><dd>{{ d.classification.suggested_fix }}</dd>
     {% if d.verification %}
     <dt>Verification</dt>

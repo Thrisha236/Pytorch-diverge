@@ -11,16 +11,21 @@ Limitation: full backward hooks cannot be used on modules with in-place activati
 
 from __future__ import annotations
 
+import os
+import sys
 import traceback
+import weakref
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from typing import Any, Literal
 
 import torch
 from pydantic import BaseModel
 
-from torch_diverge.fingerprint import TensorFingerprint, fingerprint
+from torch_diverge.fingerprint import TensorFingerprint, UnsupportedTensorError, fingerprint
 from torch_diverge.recorder import dispatch
+from torch_diverge.recorder.arguments import canonical_arguments
 
 Phase = Literal["forward", "backward", "optimizer"]
 
@@ -33,6 +38,16 @@ class FineEntry(BaseModel):
     name: str  # aten op name for ops, module class name for modules
     call_index: int | None = None  # modules only
     outputs: list[TensorFingerprint]
+    # Operation identity and evidence for the causal analysis (all optional: logs written before
+    # they existed still load, and are then reported as having no input evidence).
+    overload: str | None = None  # full overload name, e.g. "aten::add.Tensor"
+    inputs: list[TensorFingerprint] = []  # tensor arguments, fingerprinted before the op ran
+    inputs_captured: bool = False
+    # Canonical text of the non-tensor arguments by name (see recorder/arguments.py).
+    arguments: dict[str, str] = {}
+    arguments_captured: bool = False
+    module_call: int | None = None  # which call of the active module this op ran in
+    site: str | None = None  # innermost Python source line outside torch, when there is one
 
 
 class FineLog(BaseModel):
@@ -55,6 +70,123 @@ def _user_stack() -> list[str]:
     ]
 
 
+UNINITIALISED = "uninitialized"
+
+
+def _returns_uninitialised(op: str) -> bool:
+    """Ops whose output memory is undefined until something writes it (`aten::empty` and kin)."""
+    base = op.removeprefix("aten::")
+    return base.startswith(("empty", "new_empty", "_empty"))
+
+
+class _Coverage:
+    """Which bytes of an `empty`-created storage have been written, as merged byte intervals.
+
+    Only writes through a dense, non-overlapping tensor (a contiguous tensor or a permutation of
+    one) add coverage. Any other write (a strided slice such as `t[:, :2]`) is not credited, so a
+    buffer written that way stays "partially initialised" until a dense write covers it: the
+    tracker errs towards "not comparable", never towards "initialised".
+    """
+
+    __slots__ = ("intervals", "nbytes", "ref", "untracked")
+
+    def __init__(self, nbytes: int, ref: Any) -> None:
+        self.nbytes = nbytes
+        self.intervals: list[tuple[int, int]] = []
+        self.ref = ref
+        self.untracked = False  # something was written through a non-dense view: where is unknown
+
+    def add(self, start: int, end: int) -> None:
+        if end <= start:
+            return
+        merged: list[tuple[int, int]] = []
+        for s, e in sorted([*self.intervals, (start, end)]):
+            if merged and s <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], e))
+            else:
+                merged.append((s, e))
+        self.intervals = merged
+
+    def covers(self, start: int, end: int) -> bool:
+        return any(s <= start and end <= e for s, e in self.intervals)
+
+    def overlaps(self, start: int, end: int) -> bool:
+        return any(s < end and start < e for s, e in self.intervals)
+
+
+def _dense_region(t: torch.Tensor) -> tuple[int, int] | None:
+    """Byte range [start, end) of storage that `t` occupies if it is dense and non-overlapping
+    (every byte of the range belongs to exactly one element), else None."""
+    if t.numel() == 0:
+        return None
+    expected = 1
+    for stride, size in sorted((st, sz) for st, sz in zip(t.stride(), t.shape, strict=True) if sz > 1):
+        if stride != expected:
+            return None
+        expected *= size
+    item = int(t.element_size())
+    start = int(t.storage_offset()) * item
+    return start, start + int(t.numel()) * item
+
+
+def _uninitialised(t: torch.Tensor) -> TensorFingerprint:
+    """Stand-in for a tensor nobody has written yet: its bytes are whatever the allocator left,
+    so they say nothing about the run and must never decide that two runs differ."""
+    return TensorFingerprint(
+        shape=tuple(int(d) for d in t.shape), dtype=str(t.dtype), device=str(t.device),
+        hash=UNINITIALISED, sum=0.0, abs_sum=0.0, l2=0.0, max_abs=0.0, nan_count=0, inf_count=0,
+        layout="strided", stats_unavailable="uninitialised memory",
+    )
+
+
+PARTIAL = "partially_initialized"
+
+# Ops that rewrite a tensor's metadata in place (their schema says `Tensor(a!)`) but not its data.
+_METADATA_ONLY = frozenset({
+    "t_", "transpose_", "swapaxes_", "swapdims_", "squeeze_", "unsqueeze_", "as_strided_",
+    "detach_", "resize_", "resize_as_", "set_", "requires_grad_",
+})
+
+_OWN_DIRS = tuple(
+    os.path.normcase(os.path.dirname(p))
+    for p in (torch.__file__, os.path.dirname(os.path.abspath(__file__)))
+)
+
+
+def _source_site() -> str | None:
+    """The innermost frame outside torch and torch-diverge (the line that issued the op)."""
+    frame = sys._getframe(2)
+    for _ in range(100):
+        if frame is None:
+            return None
+        filename = frame.f_code.co_filename
+        if not filename.startswith("<") and not os.path.normcase(filename).startswith(_OWN_DIRS):
+            return f"{filename}:{frame.f_lineno} in {frame.f_code.co_name}"
+        frame = frame.f_back  # type: ignore[assignment]
+    return None
+
+
+def _storage_ptr(t: torch.Tensor) -> int | None:
+    try:
+        return int(t.untyped_storage().data_ptr())
+    except Exception:  # noqa: BLE001  tensors without storage (meta, subclasses, ...)
+        return None
+
+
+@dataclass
+class _Pending:
+    """What is known about an op before it runs."""
+
+    phase: Phase
+    module: str | None
+    module_call: int | None
+    inputs: list[TensorFingerprint]
+    site: str | None
+    tensors: list[torch.Tensor]  # the input tensors themselves (to spot aliasing and in-place)
+    written: list[torch.Tensor]  # the arguments the op writes into (from its schema)
+    arguments: dict[str, str]  # canonical non-tensor arguments (recorder/arguments.py)
+
+
 def _tensors(obj: Any) -> list[torch.Tensor]:
     if isinstance(obj, torch.Tensor):
         return [obj]
@@ -71,10 +203,18 @@ class FineRecorder:
         model: torch.nn.Module,
         optimizer: torch.optim.Optimizer | None = None,
         stack_seq: int | None = None,
+        cache_fingerprints: bool = True,
     ):
         self.model = model
         self.optimizer = optimizer
         self.stack_seq = stack_seq
+        # Inputs are usually earlier outputs, so a fingerprint is reused while nothing has written
+        # to the tensor: its version counter is unchanged AND no traced op has written to its
+        # storage (the counter alone misses `_foreach_*_`, fused and batch-norm writes). Writes
+        # outside the traced ops (NumPy views, C extensions) are invisible to both. The cache holds
+        # weak references only: a strong reference makes PyTorch insert extra `detach` ops into
+        # the trace, and an entry is dropped when its tensor is freed.
+        self.cache_fingerprints = cache_fingerprints
         self.stack: list[str] | None = None
         self.names = {m: (n or "<root>") for n, m in model.named_modules()}
         self.entries: list[FineEntry] = []
@@ -84,10 +224,16 @@ class FineRecorder:
     def _reset(self) -> None:
         self.entries = []
         self._seq = 0
-        self._stack: list[str] = []
+        self._stack: list[tuple[str, int]] = []  # (module, which call of it) of the live forwards
         self._bwd_module: str | None = None
+        self._bwd_task = -1
         self._in_optimizer = False
         self._calls: dict[tuple[str, str], int] = {}
+        self._entered: dict[str, int] = {}  # forward calls started, per module
+        self._bwd_visits: dict[str, int] = {}  # backward visits started, per module
+        self._cache: dict[int, tuple[weakref.ref[torch.Tensor], int, int, TensorFingerprint]] = {}
+        self._epoch: dict[int, int] = {}  # storage address -> number of traced writes to it
+        self._coverage: dict[int, _Coverage] = {}  # storage address -> written bytes (empty only)
         self._busy = False  # fingerprinting runs ops too; don't log the recorder's own work
 
     @staticmethod
@@ -99,21 +245,131 @@ class FineRecorder:
         except Exception as exc:  # noqa: BLE001
             return TensorFingerprint.placeholder(t, exc)
 
+    def _register_empty(self, t: torch.Tensor) -> None:
+        """Start tracking the bytes of a storage that `empty` just allocated."""
+        try:
+            storage = t.untyped_storage()
+            ptr, nbytes = int(storage.data_ptr()), int(storage.nbytes())
+        except Exception:  # noqa: BLE001  tensors without storage
+            return
+        if nbytes == 0:
+            return
+        coverage = self._coverage
+
+        def forget(ref: Any) -> None:  # the storage is gone: its address may be reused
+            entry = coverage.get(ptr)
+            if entry is not None and entry.ref is ref:
+                del coverage[ptr]
+
+        try:
+            coverage[ptr] = _Coverage(nbytes, weakref.ref(storage, forget))
+        except TypeError:  # not weak-referenceable: leave it untracked
+            return
+
+    def _mark_written(self, w: torch.Tensor) -> None:
+        ptr = _storage_ptr(w)
+        entry = self._coverage.get(ptr) if ptr is not None else None
+        if entry is None:
+            return
+        region = _dense_region(w)
+        if region is not None:
+            entry.add(*region)
+        else:
+            entry.untracked = True
+
+    def _verdict(self, t: torch.Tensor) -> str:
+        """"ok" (fingerprint it), "uninit" (nothing it holds was ever written) or "partial"
+        (some of what it holds was written, some not, or that cannot be told)."""
+        ptr = _storage_ptr(t)
+        entry = self._coverage.get(ptr) if ptr is not None else None
+        if entry is None or t.numel() == 0:
+            return "ok"
+        region = _dense_region(t)
+        written_somewhere = bool(entry.intervals) or entry.untracked
+        if region is None:  # a strided view: only a fully written storage vouches for it
+            if entry.covers(0, entry.nbytes):
+                return "ok"
+            return "partial" if written_somewhere else "uninit"
+        if entry.covers(*region):
+            return "ok"
+        # A write through a strided view may have touched this region; it cannot be ruled out.
+        return "partial" if entry.overlaps(*region) or entry.untracked else "uninit"
+
+    def _cached_fingerprint(self, t: torch.Tensor, fresh: bool = False) -> TensorFingerprint:
+        """Fingerprint `t`, reusing the last one while nothing has written to it (see __init__).
+        Memory that `empty` allocated is fingerprinted only where it has been written: a tensor
+        nobody wrote gets the "uninitialized" stand-in, a half-written one is "not comparable".
+        `fresh` skips the lookup: an op has just written to `t`."""
+        version = dispatch.tensor_version(t)
+        ptr = _storage_ptr(t)
+        epoch = self._epoch.get(ptr, 0) if ptr is not None else 0
+        if version is not None and not fresh:
+            hit = self._cache.get(id(t))
+            if hit is not None and hit[0]() is t and hit[1] == version and hit[2] == epoch:
+                return hit[3]
+        verdict = self._verdict(t)
+        if verdict == "uninit":
+            fp = _uninitialised(t)
+        elif verdict == "partial":
+            fp = TensorFingerprint.placeholder(t, UnsupportedTensorError(
+                PARTIAL, "only part of this buffer has been written, so its contents are undefined"
+            ))
+        else:
+            fp = self._fingerprint(t)
+        if version is not None and (verdict != "ok" or self.cache_fingerprints):
+            self._remember(t, version, epoch, fp)
+        return fp
+
+    def _remember(self, t: torch.Tensor, version: int, epoch: int, fp: TensorFingerprint) -> None:
+        key = id(t)
+        cache = self._cache
+
+        def forget(ref: weakref.ref[torch.Tensor]) -> None:
+            entry = cache.get(key)
+            if entry is not None and entry[0] is ref:
+                del cache[key]
+
+        try:
+            cache[key] = (weakref.ref(t, forget), version, epoch, fp)
+        except TypeError:  # not weak-referenceable: just do not cache it
+            pass
+
+    def _output_fingerprint(
+        self, t: torch.Tensor, name: str, kind: str, pending: _Pending | None
+    ) -> TensorFingerprint:
+        # A tensor the op wrote into (`copy_`, `add(..., out=t)`, a batch-norm running statistic)
+        # has real contents now, and its version counter only moves after the op returns.
+        # Metadata-only ops (`t_`, `resize_`) write nothing.
+        written = (
+            pending is not None
+            and name.removeprefix("aten::") not in _METADATA_ONLY
+            and any(t is w for w in pending.written)
+        )
+        return self._cached_fingerprint(t, fresh=written)
+
     def _add(
         self, kind: Literal["op", "module"], phase: Phase, module: str | None, name: str,
         tensors: list[torch.Tensor], call_index: int | None = None,
+        pending: _Pending | None = None, overload: str | None = None,
     ) -> None:
         if kind == "op" and self._seq == self.stack_seq:
             self.stack = _user_stack()
         self._busy = True
         try:
-            outputs = [self._fingerprint(t) for t in tensors]
+            outputs = [self._output_fingerprint(t, name, kind, pending) for t in tensors]
         finally:
             self._busy = False
+        extra: dict[str, Any] = {}
+        if pending is not None:
+            extra = {
+                "overload": overload, "inputs": pending.inputs, "inputs_captured": True,
+                "arguments": pending.arguments, "arguments_captured": True,
+                "module_call": pending.module_call, "site": pending.site,
+            }
         self.entries.append(
             FineEntry(
                 seq=self._seq, kind=kind, phase=phase, module=module, name=name,
-                call_index=call_index, outputs=outputs,
+                call_index=call_index, outputs=outputs, **extra,
             )
         )
         self._seq += 1
@@ -124,18 +380,62 @@ class FineRecorder:
         self._calls[(phase, qual)] = idx + 1
         self._add("module", phase, qual, type(mod).__name__, tensors, call_index=idx)
 
-    def _on_op(self, name: str, out: Any) -> None:
-        tensors = _tensors(out)
-        if self._busy or not tensors:
-            return
+    def _context(self) -> tuple[Phase, str | None, int | None]:
+        """Phase, active module and which call (or backward visit) of it we are in."""
         if self._in_optimizer:
-            phase: Phase = "optimizer"
-            module = None
-        elif dispatch.in_backward():
-            phase, module = "backward", self._bwd_module
-        else:
-            phase, module = "forward", (self._stack[-1] if self._stack else None)
-        self._add("op", phase, module, name, tensors)
+            return "optimizer", None, None
+        task = dispatch.backward_task()
+        if task != -1:
+            if task != self._bwd_task:  # a new backward() call: forget the previous pass's module
+                self._bwd_task, self._bwd_module = task, None
+            module = self._bwd_module
+            visit = self._bwd_visits.get(module, 0) - 1 if module is not None else None
+            return "backward", module, visit
+        if not self._stack:
+            return "forward", None, None
+        module, call = self._stack[-1]
+        return "forward", module, call
+
+    def _on_pre(
+        self, name: str, overload: str, args: tuple[Any, ...], kwargs: dict[str, Any],
+        written: list[torch.Tensor], names: list[str],
+    ) -> _Pending | None:
+        if self._busy:
+            return None
+        phase, module, call = self._context()
+        self._busy = True
+        try:
+            tensors = _tensors((args, kwargs))
+            inputs = [self._cached_fingerprint(t) for t in tensors]
+        finally:
+            self._busy = False
+        # Backward ops run in the autograd engine: a Python line there would be the call to
+        # .backward(), not the code that made the op, so none is recorded.
+        site = None if phase == "backward" else _source_site()
+        arguments = canonical_arguments(args, kwargs, names)
+        return _Pending(phase, module, call, inputs, site, tensors, written, arguments)
+
+    def _on_post(self, name: str, overload: str, out: Any, pending: _Pending | None) -> None:
+        if self._busy or pending is None:
+            return
+        if name.removeprefix("aten::") not in _METADATA_ONLY:
+            for w in pending.written:  # whatever shares this storage is stale from now on
+                ptr = _storage_ptr(w)
+                if ptr is not None:
+                    self._epoch[ptr] = self._epoch.get(ptr, 0) + 1
+                self._mark_written(w)
+        tensors = _tensors(out)
+        if _returns_uninitialised(name):
+            for t in tensors:
+                self._register_empty(t)
+        # An op's effect is what it returns plus what it wrote into (`_foreach_add_` returns
+        # nothing; batch norm updates running statistics it does not return).
+        tensors += [w for w in pending.written if not any(w is t for t in tensors)]
+        if not tensors:
+            return
+        self._add(
+            "op", pending.phase, pending.module, name, tensors, pending=pending, overload=overload
+        )
 
     def _install_hooks(self) -> list[Any]:
         handles: list[Any] = []
@@ -143,7 +443,9 @@ class FineRecorder:
             qual = self.names[mod]
 
             def fwd_pre(_m: torch.nn.Module, _a: Any, qual: str = qual) -> None:
-                self._stack.append(qual)
+                call = self._entered.get(qual, 0)
+                self._entered[qual] = call + 1
+                self._stack.append((qual, call))
 
             def fwd(m: torch.nn.Module, _a: Any, out: Any) -> None:
                 self._stack.pop()
@@ -151,6 +453,7 @@ class FineRecorder:
 
             def bwd_pre(_m: torch.nn.Module, _g: Any, qual: str = qual) -> None:
                 self._bwd_module = qual
+                self._bwd_visits[qual] = self._bwd_visits.get(qual, 0) + 1
 
             def bwd(m: torch.nn.Module, grad_in: Any, _grad_out: Any) -> None:
                 self._module_entry("backward", m, _tensors(grad_in))
@@ -176,7 +479,7 @@ class FineRecorder:
         use_ops = dispatch.available()
         self.fallback_reason = None if use_ops else dispatch.unavailable_reason()
         handles = self._install_hooks()
-        ctx: Any = dispatch.op_logging(self._on_op) if use_ops else nullcontext()
+        ctx: Any = dispatch.op_tracing(self._on_pre, self._on_post) if use_ops else nullcontext()
         try:
             with ctx:
                 yield

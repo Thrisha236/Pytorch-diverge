@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from rich.console import Console
 
+from torch_diverge.causal import format_chain
 from torch_diverge.verify import Diagnosis
 
 
@@ -77,7 +78,12 @@ def print_diagnosis(console: Console, d: Diagnosis) -> None:
     c = d.classification
     if c is None:
         return
-    console.print(f"  Evidence: {c.evidence}", soft_wrap=True)
+    console.print(f"  Evidence: {c.evidence}", soft_wrap=True, markup=False, highlight=False)
+    if c.attribution_note and c.attribution != "introducer_candidate":
+        console.print(f"  Caution: {c.attribution_note}.", soft_wrap=True, markup=False, style="yellow")
+    if d.replay and d.replay.causal:
+        for line in format_chain(d.replay.causal):
+            console.print(f"  {line}", soft_wrap=True, markup=False, highlight=False)
     console.print(f"  Suggested fix: {c.suggested_fix}", soft_wrap=True)
     if d.verification:
         colour = {True: "green", False: "red", None: "yellow"}[d.verification.verified]
