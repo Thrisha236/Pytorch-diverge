@@ -53,10 +53,10 @@ def test_without_an_introducer_the_first_difference_is_named_with_a_warning() ->
     a = [op(0, "aten::add", ["u"], ["v"], "m")]
     b = [op(0, "aten::add", ["u2"], ["v2"], "m")]
     causal = analyze(a, b)
-    assert causal.status == "unresolved"
+    assert causal.outcome == "INCONCLUSIVE"
     c = _classify(_replay(causal))
     assert c.op == "aten::add" and c.attribution == "first_difference"
-    assert c.attribution_confidence == "none" and "may only carry" in (c.attribution_note or "")
+    assert c.attribution_confidence is None and "may only carry" in (c.attribution_note or "")
 
 
 def test_a_replay_without_a_causal_analysis_behaves_as_before() -> None:

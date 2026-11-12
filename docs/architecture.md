@@ -59,14 +59,21 @@ Three properties of the tracer matter for correctness:
   bool, int, float as its exact bits, complex, str, dtype, device, layout, memory format, and lists
   or tuples of those) get an exact canonical text; arbitrary objects are never compared by
   `repr`: they are recorded as `unsupported:<type>`, which the analysis treats as "cannot be
-  compared" (the call is unresolved), never as equal. A `torch.Generator` argument is marked and
-  left out of the comparison (its state is covered only by the per-step RNG fingerprint, and a
-  random op whose generator differs is exactly what an introducer looks like). A Python scalar such
-  as the `2.0` in `x * 2.0` reaches the tracer as an argument (`other`), not as a tensor, so
-  `x * 2.0` against `x * 3.0` is a difference in arguments. Arguments that differ while the tensors
-  match make the call
-  `PROPAGATED_DIVERGENCE` ("the operation was called differently"), never an introducer; trailing
-  default arguments are not passed to the tracer, which is the same in both runs.
+  compared" (the call is unresolved), never as equal. A Python scalar such as the `2.0` in
+  `x * 2.0` reaches the tracer as an argument (`other`), not as a tensor, so `x * 2.0` against
+  `x * 3.0` is a difference in arguments. Arguments that differ while the tensor inputs match make
+  the call an `INVOCATION_MISMATCH` ("the operation was called differently"), never an introducer
+  and not a propagation either: the cause is upstream (a code path or a value computed from earlier
+  data). Trailing default arguments are not passed to the tracer, which is the same in both runs.
+- **Random-number state.** A random operation (anything with a `generator` argument, plus `rand`,
+  `randn`, `normal`, `bernoulli`, `dropout` and similar that use the default generator) records the
+  state of the generator it is about to consume, read with `get_state()` before it runs: an
+  explicit `torch.Generator`, or the default CPU generator. It is an input of the operation: if it
+  differs between the runs the operation is `PROPAGATED_DIVERGENCE` ("the random-number generator
+  state differs"), never an introducer, which is why a `torch.randn` seeded from OS entropy is not
+  a model of a racing kernel. Only the CPU is supported; on any other device the state is recorded
+  as unsupported and the operation is `UNRESOLVED_ALIGNMENT`, and the report says so. The list of
+  random operations is a name list, so a random op missing from it is treated as deterministic.
 - **Uninitialised and partially initialised memory.** Memory that `empty` allocated holds whatever
   the allocator left, which used to cause false divergences (audit M-12). The tracer keeps, per
   such storage, the byte ranges that traced writes have covered. A tensor is then one of: *nothing
@@ -110,13 +117,21 @@ in the opposite order.
 | Label | Meaning |
 |---|---|
 | `MATCHING` | outputs equal (a difference in the inputs that was absorbed is noted) |
-| `DIVERGENCE_INTRODUCER_CANDIDATE` | inputs equal, outputs differ |
-| `PROPAGATED_DIVERGENCE` | an input already differed |
-| `UNRESOLVED_ALIGNMENT` | cannot be paired confidently, or a tensor could not be fingerprinted, or inputs were not recorded |
+| `DIVERGENCE_INTRODUCER_CANDIDATE` | tensor inputs, arguments and random state equal, outputs differ |
+| `PROPAGATED_DIVERGENCE` | a tensor input or the random-number state already differed |
+| `INVOCATION_MISMATCH` | tensor inputs equal, non-tensor arguments differ: called differently |
+| `UNRESOLVED_ALIGNMENT` | cannot be paired confidently, a tensor or argument could not be compared, inputs were not recorded, or the op reads memory that was never completely written |
 
-**Result.** `CausalAnalysis` holds the status (`identical`, `candidate_found`, `unresolved`,
-`no_op_trace`), the last matching operation, the first candidate and any others, the propagated
-and unresolved operations (lists capped at 25, with totals), notes, and what evidence is missing.
+**Outcome and confidence are separate.** `CausalAnalysis.outcome` is one of `IDENTICAL`,
+`DIVERGENCE_FOUND` (a candidate introducer exists), `INCONCLUSIVE` (differences or missing
+evidence but no operation can be named; this includes reading uninitialised memory and
+invocation mismatches only) and `NOT_COMPARABLE` (no operation trace, or nothing could be aligned).
+`confidence` (`high`, `medium`, `low`) belongs to a `DIVERGENCE_FOUND` finding only and is `null`
+otherwise; it is never used to express an outcome.
+
+**Result.** `CausalAnalysis` holds the outcome, the last matching operation, the first candidate
+and any others, the propagated, invocation-mismatch and unresolved operations (lists capped at 25,
+with totals), notes, and what evidence is missing.
 
 **Confidence** is `high` when nothing is unresolved and the order of operations agrees; `medium`
 when other operations are unresolved or the order differs; `low` when an unresolved operation
@@ -127,11 +142,11 @@ the evidence, not a probability. The classifier only replaces "the first operati
 differs" with the candidate at `high` or `medium` confidence.
 
 **What it cannot say.** A candidate is evidence, not proof: its inputs matched *as far as the
-tracer can see*. Scalar and other non-tensor arguments are not compared; an operation that was not
-traced, or a tensor changed behind the version counter, is invisible. If every differing operation
-already had a differing input the status is `unresolved` ("the difference entered from outside the
-traced operations", for example a parameter or a constant tensor that differs), and the classifier
-falls back to the first operation whose output differs and says so (`attribution: first_difference`).
+tracer can see*. An operation that was not traced, or a tensor changed by a write the tracer cannot
+see, is invisible. If every differing operation already had a differing input the outcome is
+`INCONCLUSIVE` ("the difference entered from outside the traced operations", for example a
+parameter or a constant tensor that differs), and the classifier falls back to the first operation
+whose output differs and says so (`attribution: first_difference`).
 
 ## 4. Where the result is used
 
@@ -149,9 +164,9 @@ CUDA (nothing was run on a GPU), `torch.compile`, and distributed training. Data
 flow that changes the number of calls of an operation is handled by the evidence diff, but calls
 with no exact counterpart stay unresolved and lower the confidence. When the inputs differ and the
 outputs do not (a difference absorbed, for example by a ReLU), the call is `MATCHING` and the
-analysis may report `identical` with a note; the status describes outputs. Backward operations that
+analysis may report `IDENTICAL` with a note; the outcome describes outputs. Backward operations that
 run after a module's backward hook and before the next one are attributed to the last module
-visited. `confidence: none` means both "identical" and "no claim"; read the status. A few
+visited. Random operations on a device other than the CPU are unresolved. A few
 limits of the recorder are also listed in the README. See
 [limitations in the README](../README.md#limitations).
 

@@ -220,7 +220,7 @@ def test_identical_runs_with_partial_buffers_do_not_invent_a_divergence() -> Non
     a, b = ops_of(run), ops_of(run)
     r = analyze(a, b)
     assert r.counts[INTRODUCER] == 0
-    assert r.status in {"identical", "unresolved"}
+    assert r.outcome in {"IDENTICAL", "INCONCLUSIVE"}
 
 
 def test_ordinary_tensors_are_unaffected() -> None:

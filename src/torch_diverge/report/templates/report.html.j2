@@ -78,12 +78,12 @@
   {% if causal %}
   <h2>Evidence chain</h2>
   <div class="card">
-    {% if causal.status == 'no_op_trace' %}
+    {% if causal.outcome == 'NOT_COMPARABLE' and not causal.ops_a and not causal.ops_b %}
     <p>No operation trace is available, so the divergence cannot be traced to an operation.</p>
     {% else %}
     <p>{{ causal.aligned }} of {{ causal.ops_a }} (run A) / {{ causal.ops_b }} (run B) operations
-       were aligned by identity. Result: <b>{{ causal.status.replace('_', ' ') }}</b>, confidence
-       <b>{{ causal.confidence }}</b>. An operation-level difference is evidence, not proof of the
+       were aligned by identity. Result: <b>{{ causal.outcome }}</b>{% if causal.confidence %}, confidence
+       <b>{{ causal.confidence }}</b>{% endif %}. An operation-level difference is evidence, not proof of the
        root cause.</p>
     <ol class="chain">
       {% if causal.last_matching %}{% set e = causal.last_matching %}
@@ -111,6 +111,11 @@
       {% if causal.other_candidates %}
       <li class="intro"><span class="tag">Other candidates</span><br>
         {% for e in causal.other_candidates %}<code>{{ e.name }}</code> in <code>{{ e.module or 'no module' }}</code>{{ ', ' if not loop.last }}{% endfor %}</li>
+      {% endif %}
+      {% if causal.invocation_mismatch_total %}
+      <li class="unres"><span class="tag">Called differently ({{ causal.invocation_mismatch_total }})</span><br>
+        {% for e in causal.invocation_mismatches[:6] %}<code>{{ e.name }}</code> ({{ e.module or 'no module' }}, {{ e.phase }}){{ ', ' if not loop.last }}{% endfor %}.
+        The tensor inputs matched but non-tensor arguments differ, so these are not introducers.</li>
       {% endif %}
       {% if causal.propagated_total %}
       <li class="prop"><span class="tag">Propagated differences ({{ causal.propagated_total }})</span><br>

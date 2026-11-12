@@ -239,14 +239,14 @@ def classify(
 def _attribution(replay: ReplayResult | None) -> tuple[str | None, str | None, str | None]:
     """How trustworthy the named operation is, from the causal analysis."""
     causal = replay.causal if replay else None
-    if causal is None or causal.status == "no_op_trace":
+    if causal is None or causal.outcome == "NOT_COMPARABLE":
         return "first_difference", None, "no input evidence: the first operation whose output differs"
     if causal.first_candidate is not None:
         return "introducer_candidate", causal.confidence, "; ".join(causal.notes) or None
-    if causal.status == "unresolved":
+    if causal.outcome == "INCONCLUSIVE":
         return (
             "first_difference",
-            "none",
+            None,
             ("no operation could be shown to introduce the difference; the operation named is the "
              "first whose output differs and it may only carry a difference that entered elsewhere"),
         )

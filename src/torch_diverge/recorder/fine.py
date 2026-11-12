@@ -11,6 +11,7 @@ Limitation: full backward hooks cannot be used on modules with in-place activati
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sys
 import traceback
@@ -46,6 +47,9 @@ class FineEntry(BaseModel):
     # Canonical text of the non-tensor arguments by name (see recorder/arguments.py).
     arguments: dict[str, str] = {}
     arguments_captured: bool = False
+    # Positions (in `inputs`) of tensors the op only overwrites (`copy_`, `fill_`, `out=`): their
+    # old contents are irrelevant, so an uninitialised one is not a read of undefined memory.
+    write_only_inputs: list[int] = []
     module_call: int | None = None  # which call of the active module this op ran in
     site: str | None = None  # innermost Python source line outside torch, when there is one
 
@@ -141,6 +145,22 @@ def _uninitialised(t: torch.Tensor) -> TensorFingerprint:
 
 PARTIAL = "partially_initialized"
 
+# Ops that draw random numbers. Most overloads take a `generator` argument, but the plain ones
+# (`rand`, `native_dropout`, ...) use the default generator without listing it in their schema.
+_RANDOM_OPS = frozenset({
+    "rand", "rand_like", "randn", "randn_like", "randint", "randint_like", "randperm", "normal",
+    "normal_", "uniform_", "bernoulli", "bernoulli_", "multinomial", "exponential_", "cauchy_",
+    "log_normal_", "geometric_", "random_", "poisson", "binomial", "native_dropout",
+    "_fused_dropout", "dropout", "feature_dropout", "alpha_dropout", "feature_alpha_dropout",
+    "rrelu_with_noise", "_standard_gamma", "_sample_dirichlet",
+})
+# In-place ops that overwrite their target without reading it.
+_PURE_WRITES = frozenset({
+    "copy_", "fill_", "zero_", "normal_", "uniform_", "random_", "bernoulli_", "exponential_",
+    "cauchy_", "log_normal_", "geometric_",
+})
+GENERATOR_STATE = "generator_state"
+
 # Ops that rewrite a tensor's metadata in place (their schema says `Tensor(a!)`) but not its data.
 _METADATA_ONLY = frozenset({
     "t_", "transpose_", "swapaxes_", "swapdims_", "squeeze_", "unsqueeze_", "as_strided_",
@@ -166,6 +186,36 @@ def _source_site() -> str | None:
     return None
 
 
+def _generator_state(
+    args: tuple[Any, ...], kwargs: dict[str, Any], tensors: list[torch.Tensor]
+) -> str:
+    """Identity of the random-number state a random op is about to consume.
+
+    CPU only: an explicit `torch.Generator` or the default generator is read with `get_state()`
+    before the op runs. Any other device is recorded as unsupported, which makes the operation
+    unresolved instead of leaving the generator out of the evidence.
+    """
+    explicit = next(
+        (v for v in (*args, *kwargs.values()) if isinstance(v, torch.Generator)), None
+    )
+    device: str
+    if explicit is not None:
+        device = explicit.device.type
+    else:
+        requested = kwargs.get("device")
+        device = (
+            torch.device(requested).type if isinstance(requested, (str, torch.device))
+            else (tensors[0].device.type if tensors else "cpu")
+        )
+    if device != "cpu":
+        return f"unsupported:generator_state:{device}"
+    try:
+        state = (explicit if explicit is not None else torch.default_generator).get_state()
+        return "gen:" + hashlib.blake2b(state.numpy().tobytes(), digest_size=16).hexdigest()
+    except Exception as exc:  # noqa: BLE001
+        return f"unsupported:generator_state:{type(exc).__name__}"
+
+
 def _storage_ptr(t: torch.Tensor) -> int | None:
     try:
         return int(t.untyped_storage().data_ptr())
@@ -185,6 +235,7 @@ class _Pending:
     tensors: list[torch.Tensor]  # the input tensors themselves (to spot aliasing and in-place)
     written: list[torch.Tensor]  # the arguments the op writes into (from its schema)
     arguments: dict[str, str]  # canonical non-tensor arguments (recorder/arguments.py)
+    write_only: list[int]  # positions in `inputs` that the op only overwrites
 
 
 def _tensors(obj: Any) -> list[torch.Tensor]:
@@ -364,6 +415,7 @@ class FineRecorder:
             extra = {
                 "overload": overload, "inputs": pending.inputs, "inputs_captured": True,
                 "arguments": pending.arguments, "arguments_captured": True,
+                "write_only_inputs": pending.write_only,
                 "module_call": pending.module_call, "site": pending.site,
             }
         self.entries.append(
@@ -413,7 +465,24 @@ class FineRecorder:
         # .backward(), not the code that made the op, so none is recorded.
         site = None if phase == "backward" else _source_site()
         arguments = canonical_arguments(args, kwargs, names)
-        return _Pending(phase, module, call, inputs, site, tensors, written, arguments)
+        if "generator" in names or name.removeprefix("aten::") in _RANDOM_OPS:
+            arguments[GENERATOR_STATE] = _generator_state(args, kwargs, tensors)
+        write_only = self._write_only(name, overload, tensors, written)
+        return _Pending(phase, module, call, inputs, site, tensors, written, arguments, write_only)
+
+    @staticmethod
+    def _write_only(
+        name: str, overload: str, tensors: list[torch.Tensor], written: list[torch.Tensor]
+    ) -> list[int]:
+        """Positions of input tensors the op overwrites without reading."""
+        base = name.removeprefix("aten::")
+        if overload.endswith(".out"):
+            targets = written
+        elif base in _PURE_WRITES and written:
+            targets = written[:1]
+        else:
+            return []
+        return [i for i, t in enumerate(tensors) if any(t is w for w in targets)]
 
     def _on_post(self, name: str, overload: str, out: Any, pending: _Pending | None) -> None:
         if self._busy or pending is None:

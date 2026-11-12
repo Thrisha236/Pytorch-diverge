@@ -4,12 +4,22 @@ Two replays of the same step each leave a log of aten operations with the finger
 tensors that went in and came out. This module aligns the two logs and labels every operation:
 
   MATCHING                          inputs and outputs are bitwise equal
-  DIVERGENCE_INTRODUCER_CANDIDATE   inputs equal, outputs differ: the operation (or what it ran on,
-                                    outside the traced operations) made the difference
-  PROPAGATED_DIVERGENCE             an input already differed, so the output difference may only
-                                    be carried over
+  DIVERGENCE_INTRODUCER_CANDIDATE   inputs, arguments and random state equal, outputs differ: the
+                                    operation (or what it ran on, outside the traced operations)
+                                    made the difference
+  PROPAGATED_DIVERGENCE             a tensor input or the random-number state already differed, so
+                                    the output difference may only be carried over
+  INVOCATION_MISMATCH               the tensor inputs match but the non-tensor arguments differ: the
+                                    operation was called differently (an upstream code path or a
+                                    value computed from earlier data changed); not an introducer
   UNRESOLVED_ALIGNMENT              the operation could not be paired with one in the other run, or
-                                    the evidence to classify it is missing
+                                    the evidence to classify it is missing (including a read of
+                                    memory that was never completely written)
+
+The overall result is one of four outcomes, kept apart from the confidence of a finding:
+IDENTICAL, DIVERGENCE_FOUND (a candidate introducer exists; confidence says how far to trust the
+alignment), INCONCLUSIVE (differences or missing evidence, but no operation can be named) and
+NOT_COMPARABLE (there is nothing to align).
 
 An operation-level difference is evidence, not proof of a root cause: a candidate may be the
 real source (a non-deterministic kernel), or may be fed by something the trace cannot see. The
@@ -32,19 +42,21 @@ from typing import Any, Final, Literal
 from pydantic import BaseModel
 
 from torch_diverge.fingerprint import TensorFingerprint, is_unhashable
-from torch_diverge.recorder.arguments import GENERATOR, is_unsupported
-from torch_diverge.recorder.fine import PARTIAL, FineEntry
+from torch_diverge.recorder.arguments import is_unsupported
+from torch_diverge.recorder.fine import GENERATOR_STATE, PARTIAL, UNINITIALISED, FineEntry
 
 MATCHING: Final = "MATCHING"
 INTRODUCER: Final = "DIVERGENCE_INTRODUCER_CANDIDATE"
 PROPAGATED: Final = "PROPAGATED_DIVERGENCE"
 UNRESOLVED: Final = "UNRESOLVED_ALIGNMENT"
+INVOCATION_MISMATCH: Final = "INVOCATION_MISMATCH"
 
 Label = Literal[
-    "MATCHING", "DIVERGENCE_INTRODUCER_CANDIDATE", "PROPAGATED_DIVERGENCE", "UNRESOLVED_ALIGNMENT"
+    "MATCHING", "DIVERGENCE_INTRODUCER_CANDIDATE", "PROPAGATED_DIVERGENCE",
+    "INVOCATION_MISMATCH", "UNRESOLVED_ALIGNMENT",
 ]
-Status = Literal["identical", "candidate_found", "unresolved", "no_op_trace"]
-Confidence = Literal["high", "medium", "low", "none"]
+Outcome = Literal["IDENTICAL", "DIVERGENCE_FOUND", "INCONCLUSIVE", "NOT_COMPARABLE"]
+Confidence = Literal["high", "medium", "low"]
 
 _LIST_CAP = 25
 _DIFF_CAP = 4_000_000  # largest group (product of the two sizes) that is diffed
@@ -95,8 +107,9 @@ class OpEvidence(BaseModel):
 
 
 class CausalAnalysis(BaseModel):
-    status: Status
-    confidence: Confidence
+    outcome: Outcome
+    # How far to trust the named candidate; None whenever no candidate is named (not a level).
+    confidence: Confidence | None = None
     ops_a: int = 0
     ops_b: int = 0
     aligned: int = 0
@@ -106,6 +119,8 @@ class CausalAnalysis(BaseModel):
     other_candidates: list[OpEvidence] = []
     propagated: list[OpEvidence] = []
     propagated_total: int = 0
+    invocation_mismatches: list[OpEvidence] = []
+    invocation_mismatch_total: int = 0
     unresolved: list[OpEvidence] = []
     unresolved_total: int = 0
     missing_evidence: list[str] = []
@@ -211,14 +226,20 @@ def _compare(
     return out, "differ" if differ else ("unknown" if unknown else "equal")
 
 
+State = Literal["equal", "differ", "unknown"]
+
+
 def _compare_arguments(
     a: FineEntry, b: FineEntry
-) -> tuple[list[ArgumentComparison], Literal["equal", "differ", "unknown"]]:
+) -> tuple[list[ArgumentComparison], State, State]:
     """Compare the canonical non-tensor arguments. A missing argument is a difference; one with no
-    canonical form on either side is "unknown", never "equal"."""
+    canonical form on either side is "unknown", never "equal". The random-number state of a random
+    op is reported separately (third value): it is an input of the op, not part of how it was
+    called."""
     if not (a.arguments_captured and b.arguments_captured):
-        return [], "equal"  # not recorded: reported under missing evidence, not guessed
-    out, differ, unknown = [], False, False
+        return [], "equal", "equal"  # not recorded: reported under missing evidence, not guessed
+    out: list[ArgumentComparison] = []
+    flags = {"differ": False, "unknown": False, "g_differ": False, "g_unknown": False}
     for key in sorted(a.arguments.keys() | b.arguments.keys()):
         va, vb = a.arguments.get(key), b.arguments.get(key)
         eq: bool | None
@@ -228,10 +249,18 @@ def _compare_arguments(
             eq = None
         else:
             eq = va == vb
-        differ, unknown = differ or eq is False, unknown or eq is None
+        prefix = "g_" if key == GENERATOR_STATE else ""
+        flags[prefix + "differ"] = flags[prefix + "differ"] or eq is False
+        flags[prefix + "unknown"] = flags[prefix + "unknown"] or eq is None
         out.append(ArgumentComparison(name=key, value_a=va, value_b=vb, equal=eq))
     out.sort(key=lambda c: c.equal is True)  # the ones that matter first
-    return out, "differ" if differ else ("unknown" if unknown else "equal")
+
+    def state(prefix: str) -> State:
+        return "differ" if flags[prefix + "differ"] else (
+            "unknown" if flags[prefix + "unknown"] else "equal"
+        )
+
+    return out, state(""), state("g_")
 
 
 def _evidence(
@@ -263,7 +292,7 @@ def _classify_pair(a: FineEntry, b: FineEntry, invocation: int) -> tuple[OpEvide
     """Evidence for one aligned pair, and whether its inputs differed but its outputs did not."""
     reason = _incompatible(a, b)
     if reason:
-        args, _ = _compare_arguments(a, b)
+        args, _, _ = _compare_arguments(a, b)
         changed = ", ".join(c.name for c in args if c.equal is False)
         if changed:
             reason += f"; non-tensor arguments also differ ({changed})"
@@ -281,27 +310,67 @@ def _classify_pair(a: FineEntry, b: FineEntry, invocation: int) -> tuple[OpEvide
         )
         return _evidence(UNRESOLVED, reason, a, b, invocation, outputs=outs), False
     ins, in_state = _compare(a.inputs, b.inputs)
-    args, arg_state = _compare_arguments(a, b)
+    args, arg_state, gen_state = _compare_arguments(a, b)
     kw: dict[str, Any] = {"inputs": ins, "outputs": outs, "arguments": args}
-    differs, unknown = "differ" in (in_state, arg_state), "unknown" in (in_state, arg_state)
+    if _reads_undefined_memory(a, b):
+        return _evidence(
+            UNRESOLVED,
+            "reads memory that was never completely written (uninitialized or partly "
+            "initialized), so its result is undefined and there is not enough evidence",
+            a, b, invocation, **kw,
+        ), False
+    inputs_differ = "differ" in (in_state, gen_state)
     if out_state == "equal":
-        return _evidence(MATCHING, None, a, b, invocation, **kw), differs
+        return _evidence(MATCHING, None, a, b, invocation, **kw), inputs_differ or arg_state == "differ"
     if out_state == "unknown":
         return _evidence(
             UNRESOLVED, "an output could not be fingerprinted", a, b, invocation, **kw
         ), False
-    if differs:
-        reason = None
-        if in_state != "differ":  # the tensors matched: the call itself was made differently
-            changed = ", ".join(c.name for c in args if c.equal is False)
-            reason = f"non-tensor arguments differ ({changed}): the operation was called differently"
-        return _evidence(PROPAGATED, reason, a, b, invocation, **kw), False
-    if unknown:
-        what = "an input could not be fingerprinted" if in_state == "unknown" else (
-            "a non-tensor argument has no canonical form and cannot be compared"
+    if inputs_differ:
+        what = []
+        if in_state != "differ":
+            what.append("the random-number generator state differs")
+        if arg_state == "differ":
+            what.append("non-tensor arguments also differ")
+        return _evidence(PROPAGATED, "; ".join(what) or None, a, b, invocation, **kw), False
+    if "unknown" in (in_state, gen_state):
+        what_unknown = (
+            "an input could not be fingerprinted" if in_state == "unknown"
+            else "the random-number generator state could not be captured on this device"
         )
-        return _evidence(UNRESOLVED, what, a, b, invocation, **kw), False
+        return _evidence(UNRESOLVED, what_unknown, a, b, invocation, **kw), False
+    if arg_state == "differ":
+        changed = ", ".join(c.name for c in args if c.equal is False)
+        return _evidence(
+            INVOCATION_MISMATCH,
+            f"the tensor inputs match but non-tensor arguments differ ({changed}): the operation "
+            "was called differently",
+            a, b, invocation, **kw,
+        ), False
+    if arg_state == "unknown":
+        return _evidence(
+            UNRESOLVED, "a non-tensor argument has no canonical form and cannot be compared",
+            a, b, invocation, **kw,
+        ), False
     return _evidence(INTRODUCER, None, a, b, invocation, **kw), False
+
+
+def _undefined(t: TensorFingerprint) -> bool:
+    return t.hash == UNINITIALISED or t.layout == PARTIAL
+
+
+def _reads_undefined_memory(a: FineEntry, b: FineEntry) -> bool:
+    """Does the op read an input whose contents were never completely written? Overwritten targets
+    (`copy_`, `fill_`, `out=`) and ops that only reshape such memory (all outputs undefined too)
+    do not read it."""
+    exempt = set(a.write_only_inputs) | set(b.write_only_inputs)
+    reads = any(
+        _undefined(t) and i not in exempt
+        for entry in (a, b) for i, t in enumerate(entry.inputs)
+    )
+    if not reads:
+        return False
+    return not all(_undefined(t) for t in (*a.outputs, *b.outputs))
 
 
 _Signature = tuple[tuple[str, ...], tuple[str, ...], tuple[tuple[str, str], ...]]
@@ -338,7 +407,7 @@ def analyze(log_a: list[FineEntry], log_b: list[FineEntry]) -> CausalAnalysis:
     ops_b = [e for e in log_b if e.kind == "op"]
     if not ops_a and not ops_b:
         return CausalAnalysis(
-            status="no_op_trace", confidence="none",
+            outcome="NOT_COMPARABLE",
             missing_evidence=[
                 ("no operations were traced: the dispatch-mode log was unavailable or the step "
                  "ran no tensor operations, so only module-level results exist")
@@ -408,7 +477,7 @@ def analyze(log_a: list[FineEntry], log_b: list[FineEntry]) -> CausalAnalysis:
         ev.position = pos
         evidence.append(ev)
 
-    counts = {k: 0 for k in (MATCHING, INTRODUCER, PROPAGATED, UNRESOLVED)}
+    counts = {k: 0 for k in (MATCHING, INTRODUCER, PROPAGATED, INVOCATION_MISMATCH, UNRESOLVED)}
     for ev in evidence:
         counts[ev.classification] += 1
 
@@ -436,6 +505,7 @@ def analyze(log_a: list[FineEntry], log_b: list[FineEntry]) -> CausalAnalysis:
 
     candidates = [e for e in evidence if e.classification == INTRODUCER]
     propagated = [e for e in evidence if e.classification == PROPAGATED]
+    mismatches = [e for e in evidence if e.classification == INVOCATION_MISMATCH]
     unresolved = [e for e in evidence if e.classification == UNRESOLVED]
     first = candidates[0] if candidates else None
 
@@ -444,12 +514,18 @@ def analyze(log_a: list[FineEntry], log_b: list[FineEntry]) -> CausalAnalysis:
     no_args = sum(1 for e in every if not e.arguments_captured)
     if no_args:
         missing.append(f"non-tensor arguments were not recorded for {no_args} operation(s)")
-    if any(GENERATOR in e.arguments.values() for e in every):
+    no_state = sum(
+        1 for e in every if is_unsupported(e.arguments.get(GENERATOR_STATE, ""))
+    )
+    if no_state:
         missing.append(
-            "random-number generator arguments are not compared (the generator's state is "
-            "covered only by the per-step RNG fingerprint)"
+            f"{no_state} random operation(s) ran where the generator state cannot be captured "
+            "(only the CPU is supported; CUDA is untested), so they are unresolved"
         )
-    opaque = sum(1 for e in every for v in e.arguments.values() if is_unsupported(v))
+    opaque = sum(
+        1 for e in every for k, v in e.arguments.items()
+        if is_unsupported(v) and k != GENERATOR_STATE
+    )
     if opaque:
         missing.append(
             f"{opaque} non-tensor argument(s) have no canonical form and cannot be compared"
@@ -478,12 +554,13 @@ def analyze(log_a: list[FineEntry], log_b: list[FineEntry]) -> CausalAnalysis:
     if unresolved:
         missing.append(f"{len(unresolved)} operation(s) could not be aligned or compared")
 
+    confidence: Confidence | None = None
     if first is not None:
-        status: Status = "candidate_found"
+        outcome: Outcome = "DIVERGENCE_FOUND"
         before = [e for e in unresolved if _pos(e) < _pos(first)]
         same_group = [e for e in unresolved if _group_of(e) == _group_of(first)]
         earlier_propagation = [e for e in propagated if _pos(e) < _pos(first)]
-        confidence: Confidence = "high"
+        confidence = "high"
         if unresolved or reordered:
             confidence = "medium"
         if before or same_group or earlier_propagation or (reordered and b_only_positions):
@@ -504,26 +581,36 @@ def analyze(log_a: list[FineEntry], log_b: list[FineEntry]) -> CausalAnalysis:
                 "source rather than the first"
             )
         boundary = _pos(first)
-    elif propagated or unresolved:
-        status, confidence = "unresolved", "none"
+    elif not pairs:
+        outcome, boundary = "NOT_COMPARABLE", 0.0
+        notes.append("no operation could be aligned between the two runs, so nothing was compared")
+    elif propagated or unresolved or mismatches:
+        outcome = "INCONCLUSIVE"
         boundary = _pos(next(e for e in evidence if e.classification != MATCHING))
-        if propagated and not unresolved:
+        if propagated and not unresolved and not mismatches:
             notes.append(
                 "every operation whose output differs already had a differing input, so the "
                 "difference entered from outside the traced operations (for example a "
                 "parameter, buffer or input that differs, or an operation that was not traced)"
             )
+        if mismatches:
+            notes.append(
+                f"{len(mismatches)} operation(s) were called with different non-tensor arguments "
+                "although their tensor inputs matched: an upstream code path or a value computed "
+                "from earlier data changed, so these are not introducers"
+            )
     else:
-        status, confidence, boundary = "identical", "none", float("inf")
+        outcome, boundary = "IDENTICAL", float("inf")
 
     matching = [e for e in evidence if e.classification == MATCHING and _pos(e) < boundary]
     return CausalAnalysis(
-        status=status, confidence=confidence, ops_a=len(ops_a), ops_b=len(ops_b),
+        outcome=outcome, confidence=confidence, ops_a=len(ops_a), ops_b=len(ops_b),
         aligned=len(pairs), counts=counts,
         last_matching=matching[-1] if matching else None,
         first_candidate=first,
         other_candidates=candidates[1:_LIST_CAP + 1],
         propagated=propagated[:_LIST_CAP], propagated_total=len(propagated),
+        invocation_mismatches=mismatches[:_LIST_CAP], invocation_mismatch_total=len(mismatches),
         unresolved=unresolved[:_LIST_CAP], unresolved_total=len(unresolved),
         missing_evidence=missing, notes=notes,
     )
@@ -559,11 +646,12 @@ def describe_op(e: OpEvidence) -> str:
 
 def format_chain(c: CausalAnalysis) -> list[str]:
     """The evidence chain as plain lines (terminal and CLI output)."""
-    if c.status == "no_op_trace":
+    if c.outcome == "NOT_COMPARABLE" and not c.ops_a and not c.ops_b:
         return ["Causal analysis: no operation trace is available.", *c.missing_evidence]
     lines = [
         (f"Causal analysis ({c.aligned} operations aligned; traced {c.ops_a} in run A and "
-         f"{c.ops_b} in run B): {c.status.replace('_', ' ')}, confidence {c.confidence}.")
+         f"{c.ops_b} in run B): {c.outcome}"
+         + (f", confidence {c.confidence}." if c.confidence else "."))
     ]
     if c.last_matching:
         lines.append(f"  Last matching operation: {describe_op(c.last_matching)}")
@@ -576,11 +664,16 @@ def format_chain(c: CausalAnalysis) -> list[str]:
         )
     if c.other_candidates:
         lines.append(f"  Other candidates: {', '.join(describe_op(o) for o in c.other_candidates[:3])}")
-    for e in ([c.first_candidate] if c.first_candidate else []) + c.propagated[:3]:
+    for e in ([c.first_candidate] if c.first_candidate else []) + c.invocation_mismatches[:3]:
         changed = [a for a in e.arguments if a.equal is not True]
         if changed:
             text = ", ".join(f"{a.name} {a.value_a} vs {a.value_b}" for a in changed[:4])
             lines.append(f"  Arguments of {e.name} differ: {text}")
+    if c.invocation_mismatch_total:
+        lines.append(
+            f"  Called differently ({c.invocation_mismatch_total}), not introducers: "
+            + ", ".join(m.name for m in c.invocation_mismatches[:5])
+        )
     if c.propagated_total:
         shown = ", ".join(p.name for p in c.propagated[:5])
         more = "" if c.propagated_total <= 5 else f" and {c.propagated_total - 5} more"

@@ -71,15 +71,15 @@ def chain_with_noise_at(index: int, length: int = 5) -> tuple[list[FineEntry], l
 def test_identical_logs_have_no_divergence() -> None:
     a, b = pair(("aten::mm", "fc", ["x"], ["y"], ["x"], ["y"]), ("aten::relu", "act", ["y"], ["z"], ["y"], ["z"]))
     r = analyze(a, b)
-    assert r.status == "identical" and r.first_candidate is None
+    assert r.outcome == "IDENTICAL" and r.first_candidate is None
     assert r.last_matching is not None and r.last_matching.name == "aten::relu"
-    assert r.counts[MATCHING] == 2 and r.confidence == "none"
+    assert r.counts[MATCHING] == 2 and r.confidence is None
 
 
 def test_one_introducer_then_propagation() -> None:
     a, b = chain_with_noise_at(2, length=6)
     r = analyze(a, b)
-    assert r.status == "candidate_found"
+    assert r.outcome == "DIVERGENCE_FOUND"
     assert r.first_candidate is not None and r.first_candidate.name == "aten::op2"
     assert r.first_candidate.classification == INTRODUCER
     assert r.last_matching is not None and r.last_matching.name == "aten::op1"
@@ -109,7 +109,7 @@ def test_the_candidate_shows_input_and_output_comparison_without_raw_values() ->
 def test_inputs_that_differ_but_outputs_that_match_are_matching_with_a_note() -> None:
     a, b = pair(("aten::sign", "m", ["u"], ["s"], ["v"], ["s"]))  # the difference was absorbed
     r = analyze(a, b)
-    assert r.status == "identical"
+    assert r.outcome == "IDENTICAL"
     assert "absorbed" in " ".join(r.notes)
 
 
@@ -157,7 +157,7 @@ def test_execution_order_of_independent_branches_may_differ_without_a_false_dive
     a = [op(0, "aten::mm", ["x"], ["l"], "left"), op(1, "aten::mm", ["x"], ["r"], "right")]
     b = [op(0, "aten::mm", ["x"], ["r"], "right"), op(1, "aten::mm", ["x"], ["l"], "left")]
     r = analyze(a, b)
-    assert r.status == "identical" and r.first_candidate is None
+    assert r.outcome == "IDENTICAL" and r.first_candidate is None
     assert any("order" in n for n in r.notes)
 
 
@@ -173,7 +173,7 @@ def test_swapped_calls_of_the_same_module_are_ambiguous_and_stay_unresolved() ->
     a = [op(0, "aten::mm", ["p"], ["P"], "shared", call=0), op(1, "aten::mm", ["q"], ["Q"], "shared", call=1)]
     b = [op(0, "aten::mm", ["q"], ["Q"], "shared", call=0), op(1, "aten::mm", ["p"], ["P"], "shared", call=1)]
     r = analyze(a, b)
-    assert r.first_candidate is None and r.status == "unresolved"
+    assert r.first_candidate is None and r.outcome == "INCONCLUSIVE"
     assert r.counts[UNRESOLVED] == 2
     assert all("order" in (u.reason or "") for u in r.unresolved)
 
@@ -221,7 +221,7 @@ def test_an_op_with_two_inputs_is_propagated_if_either_input_differs() -> None:
     b = [op(0, "aten::add", ["u", "v2"], ["w2"], "m")]
     r = analyze(a, b)
     assert r.first_candidate is None and r.counts[PROPAGATED] == 1
-    assert r.status == "unresolved" and "outside the traced operations" in " ".join(r.notes)
+    assert r.outcome == "INCONCLUSIVE" and "outside the traced operations" in " ".join(r.notes)
 
 
 # ------------------------------------------------------------------ insufficient evidence
@@ -242,7 +242,7 @@ def test_an_input_that_could_not_be_fingerprinted_blocks_a_candidate() -> None:
     b = [op(0, "aten::mm", ["x"], ["y2"], "m")]
     b[0].inputs[0] = fp(unhashable_marker(UnsupportedTensorError("meta", "x")))
     r = analyze(a, b)
-    assert r.first_candidate is None and r.status == "unresolved"
+    assert r.first_candidate is None and r.outcome == "INCONCLUSIVE"
 
 
 def test_a_difference_in_a_supported_output_is_still_found_next_to_an_unsupported_one() -> None:
@@ -259,7 +259,7 @@ def test_a_missing_operation_in_one_run_is_unresolved_and_later_ops_still_align(
     r = analyze(a, b)
     assert r.counts[UNRESOLVED] == 1 and r.counts[MATCHING] == 3
     assert "missing" in (r.unresolved[0].reason or "") and r.unresolved[0].module == "m2"
-    assert r.status == "unresolved" and r.first_candidate is None
+    assert r.outcome == "INCONCLUSIVE" and r.first_candidate is None
 
 
 def test_an_operation_that_appears_only_in_the_other_run_is_unresolved() -> None:
@@ -295,7 +295,7 @@ def test_logs_without_recorded_inputs_cannot_separate_an_introducer_from_propaga
 
 def test_no_operation_trace_is_reported_as_such() -> None:
     r = analyze([], [])
-    assert r.status == "no_op_trace" and r.confidence == "none"
+    assert r.outcome == "NOT_COMPARABLE" and r.confidence is None
     assert any("no operations" in m for m in r.missing_evidence)
 
 
@@ -318,7 +318,7 @@ def test_two_independent_introducers_are_both_listed_in_execution_order() -> Non
 def test_module_entries_are_ignored() -> None:
     a = [FineEntry(seq=0, kind="module", phase="forward", module="m", name="Linear", call_index=0, outputs=[fp("a")])]
     b = [FineEntry(seq=0, kind="module", phase="forward", module="m", name="Linear", call_index=0, outputs=[fp("b")])]
-    assert analyze(a, b).status == "no_op_trace"
+    assert analyze(a, b).outcome == "NOT_COMPARABLE"
 
 
 def test_the_analysis_round_trips_through_json() -> None:
@@ -358,7 +358,7 @@ def test_a_dropped_call_does_not_turn_its_neighbour_into_a_false_introducer() ->
     a = [op(0, "aten::relu", ["x"], ["a"], None, call=None), op(1, "aten::relu", ["x"], ["b"], None, call=None)]
     b = [op(0, "aten::relu", ["x"], ["b"], None, call=None)]
     r = analyze(a, b)
-    assert r.first_candidate is None and r.status == "unresolved"
+    assert r.first_candidate is None and r.outcome == "INCONCLUSIVE"
     assert r.counts[MATCHING] == 1 and r.counts[UNRESOLVED] == 1
     assert r.unresolved[0].seq_a == 0 and "missing in run B" in (r.unresolved[0].reason or "")
     assert any("paired by matching evidence" in n for n in r.notes)
@@ -417,7 +417,7 @@ def test_an_operation_with_no_recorded_outputs_cannot_hide_a_divergence() -> Non
     a = [op(0, "aten::zero_", ["x"], [], "m")]
     b = [op(0, "aten::zero_", ["x2"], [], "m")]
     r = analyze(a, b)
-    assert r.status == "unresolved" and "no output tensors" in (r.unresolved[0].reason or "")
+    assert r.outcome == "INCONCLUSIVE" and "no output tensors" in (r.unresolved[0].reason or "")
 
 
 def test_an_operation_recorded_with_inputs_in_one_run_only_is_not_compared_by_inputs() -> None:

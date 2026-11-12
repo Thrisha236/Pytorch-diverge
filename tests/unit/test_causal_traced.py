@@ -1,17 +1,19 @@
 """P3: the causal analysis on real traced models.
 
 Each test traces a small model twice in one process with `FineRecorder` and analyses the two logs.
-The source of non-determinism is an op that draws from a generator seeded from OS entropy
-(`aten::randn`): it has no tensor inputs, so a difference in its output cannot come from earlier
-operations, like a racing GPU kernel. Everything after it only carries the difference.
+The source of non-determinism is `tdtest::noisy_add`, a custom operator whose kernel adds noise
+from OS entropy: its tensor inputs, arguments and generator state are identical in the two runs
+while its output differs, like a racing GPU kernel. Everything after it only carries the
+difference. (A `torch.randn` seeded from OS entropy would not do: the generator state is an input,
+and the analysis compares it.)
 """
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable
 from typing import Any
 
+import noisy_op
 import pytest
 import torch
 
@@ -20,20 +22,15 @@ from torch_diverge.fingerprint import fingerprint
 from torch_diverge.recorder.fine import FineLog, FineRecorder
 
 
-def entropy_noise(shape: torch.Size | tuple[int, ...]) -> torch.Tensor:
-    g = torch.Generator().manual_seed(int.from_bytes(os.urandom(4), "little"))
-    return torch.randn(tuple(shape), generator=g) * 1e-3
-
-
 class Noise(torch.nn.Module):
-    """Adds OS-entropy noise when `active`; the draw itself is an op with no tensor inputs."""
+    """Passes x through the non-deterministic custom op when `active`."""
 
     def __init__(self, active: bool = True) -> None:
         super().__init__()
         self.active = active
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return x + entropy_noise(x.shape) if self.active else x
+        return noisy_op.noisy_add(x) if self.active else x
 
 
 def trace(model_fn: Callable[[], torch.nn.Module], run: Callable[[Any], None], runs: int = 2) -> list[FineLog]:
@@ -75,25 +72,26 @@ class Chain(torch.nn.Module):
 def test_the_noisy_op_is_the_candidate_and_what_follows_only_propagates_it() -> None:
     a, b = trace(Chain, forward_only)
     r = analyze(a.entries, b.entries)
-    assert r.status == "candidate_found"
+    assert r.outcome == "DIVERGENCE_FOUND"
     c = r.first_candidate
-    assert c is not None and c.name == "aten::randn" and c.module == "noise"
-    assert c.classification == INTRODUCER and c.phase == "forward" and c.inputs == []
+    assert c is not None and c.name == "tdtest::noisy_add" and c.module == "noise"
+    assert c.classification == INTRODUCER and c.phase == "forward"
+    assert [i.equal for i in c.inputs] == [True]  # the layer before it fed both runs the same tensor
     assert c.module_call == 0 and c.site is not None and "test_causal_traced.py" in c.site
     # Operations before it matched; the last of them belongs to the layer before the noise.
     # Everything before the noise matched, including the first layer's matrix multiply.
     assert r.last_matching is not None and r.last_matching.position < c.position
     assert r.counts[MATCHING] >= 6
     names = [p.name for p in r.propagated]
-    assert "aten::add" in names and "aten::relu" in names
-    assert {p.module for p in r.propagated} >= {"noise", "act", "fc2"}
+    assert "aten::relu" in names and "aten::addmm" in names
+    assert {p.module for p in r.propagated} >= {"act", "fc2"}
     assert r.counts[INTRODUCER] == 1 and r.confidence == "high"
 
 
 def test_forward_and_backward_propagation_keeps_a_single_introducer() -> None:
     a, b = trace(Chain, forward_backward)
     r = analyze(a.entries, b.entries)
-    assert r.first_candidate is not None and r.first_candidate.name == "aten::randn"
+    assert r.first_candidate is not None and r.first_candidate.name == "tdtest::noisy_add"
     assert r.counts[INTRODUCER] == 1
     assert any(p.phase == "backward" for p in r.propagated)  # the gradients carry it on
     assert r.counts[PROPAGATED] >= 5
@@ -102,7 +100,7 @@ def test_forward_and_backward_propagation_keeps_a_single_introducer() -> None:
 def test_a_deterministic_model_gives_identical_logs_and_no_candidate() -> None:
     a, b = trace(lambda: Chain(noisy=False), forward_backward)
     r = analyze(a.entries, b.entries)
-    assert r.status == "identical" and r.first_candidate is None
+    assert r.outcome == "IDENTICAL" and r.first_candidate is None
     assert r.counts[PROPAGATED] == 0 and r.counts[INTRODUCER] == 0 and r.counts[UNRESOLVED] == 0
     assert r.counts[MATCHING] > 10 and r.last_matching is not None
 
@@ -139,7 +137,7 @@ def test_a_module_called_twice_is_blamed_on_the_right_call() -> None:
     a, b = trace(Twice, forward_only)
     r = analyze(a.entries, b.entries)
     c = r.first_candidate
-    assert c is not None and c.name == "aten::randn" and c.module == "block.noise"
+    assert c is not None and c.name == "tdtest::noisy_add" and c.module == "block.noise"
     assert c.module_call == 1  # the second call of the shared block, not the first
     # The first call of the block, noise module included, matched in both runs.
     assert r.last_matching is not None and r.last_matching.position < c.position
@@ -212,7 +210,7 @@ def test_a_different_execution_order_is_not_a_divergence() -> None:
     # module cannot be told apart by identity, so they are reported as unresolved (with the
     # reason), not guessed; everything with a distinct identity matched.
     assert r.first_candidate is None and r.counts[INTRODUCER] == 0 and r.counts[PROPAGATED] == 0
-    assert r.status in {"identical", "unresolved"}
+    assert r.outcome in {"IDENTICAL", "INCONCLUSIVE"}
     assert any("order" in n for n in r.notes)
     assert all("order" in (u.reason or "") for u in r.unresolved)
     assert r.counts[MATCHING] >= 10
@@ -221,7 +219,7 @@ def test_a_different_execution_order_is_not_a_divergence() -> None:
 def test_a_different_execution_order_still_finds_the_noisy_op_with_lower_confidence() -> None:
     a, b = _trace_swapped(noisy=True)
     r = analyze(a.entries, b.entries)
-    assert r.first_candidate is not None and r.first_candidate.name == "aten::randn"
+    assert r.first_candidate is not None and r.first_candidate.name == "tdtest::noisy_add"
     assert r.confidence in {"medium", "low"}
 
 
@@ -235,7 +233,7 @@ class BackwardNoise(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx: Any, grad: torch.Tensor) -> torch.Tensor:
-        return grad + entropy_noise(grad.shape)
+        return noisy_op.noisy_add(grad)
 
 
 class BackwardNoisy(torch.nn.Module):
@@ -252,7 +250,7 @@ def test_a_divergence_born_in_the_backward_pass_is_attributed_to_it() -> None:
     a, b = trace(BackwardNoisy, forward_backward)
     r = analyze(a.entries, b.entries)
     c = r.first_candidate
-    assert c is not None and c.phase == "backward" and c.name == "aten::randn"
+    assert c is not None and c.phase == "backward" and c.name == "tdtest::noisy_add"
     assert c.site is None  # backward ops have no Python source line
     assert any("backward operations have no Python source" in m for m in r.missing_evidence)
     assert r.last_matching is not None  # the whole forward pass and the first gradients matched
@@ -273,7 +271,7 @@ class MultiTensor(torch.nn.Module):
 def test_ops_with_several_inputs_and_outputs_are_compared_tensor_by_tensor() -> None:
     a, b = trace(MultiTensor, forward_only)
     r = analyze(a.entries, b.entries)
-    assert r.first_candidate is not None and r.first_candidate.name == "aten::randn"
+    assert r.first_candidate is not None and r.first_candidate.name == "tdtest::noisy_add"
     split = next(e for e in a.entries if e.kind == "op" and e.name in {"aten::chunk", "aten::split", "aten::split_with_sizes"})
     assert len(split.outputs) == 2
     cat = next(p for p in r.propagated if p.name == "aten::cat")
@@ -323,19 +321,19 @@ def test_uninitialised_memory_never_causes_a_difference() -> None:
 
     a, b = trace(lambda: torch.nn.Linear(1, 1), run)
     r = analyze(a.entries, b.entries)
-    assert r.status == "identical"
+    assert r.outcome == "IDENTICAL"
     assert all(o.hash == "uninitialized" for e in a.entries if e.name.startswith("aten::empty") for o in e.outputs)
 
 
 def test_an_empty_tensor_that_was_then_written_is_compared_by_its_contents() -> None:
     def run(_: Any) -> None:
         t = torch.empty(4)
-        t.copy_(entropy_noise((4,)))
+        t.copy_(noisy_op.noisy_add(torch.zeros(4)))
         t.mul_(2.0)
 
     a, b = trace(lambda: torch.nn.Linear(1, 1), run)
     r = analyze(a.entries, b.entries)
-    assert r.first_candidate is not None and r.first_candidate.name == "aten::randn"
+    assert r.first_candidate is not None and r.first_candidate.name == "tdtest::noisy_add"
     copy = next(p for p in r.propagated if p.name == "aten::copy_")
     assert copy.inputs[0].equal is True  # the destination was uninitialised: equal by construction
 
@@ -350,7 +348,7 @@ def test_unsupported_tensors_do_not_break_tracing_or_create_a_candidate() -> Non
     a, b = trace(lambda: torch.nn.Linear(1, 1), run)
     r = analyze(a.entries, b.entries)
     assert r.first_candidate is None
-    assert r.status in {"identical", "unresolved"}
+    assert r.outcome in {"IDENTICAL", "INCONCLUSIVE"}
 
 
 def test_forward_ops_carry_their_source_line_and_call_identity() -> None:

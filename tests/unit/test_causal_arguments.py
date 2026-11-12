@@ -7,11 +7,18 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any
 
+import noisy_op
 import pytest
 import torch
 from test_causal import fp, op
 
-from torch_diverge.causal import INTRODUCER, MATCHING, PROPAGATED, UNRESOLVED, analyze
+from torch_diverge.causal import (
+    INTRODUCER,
+    INVOCATION_MISMATCH,
+    MATCHING,
+    UNRESOLVED,
+    analyze,
+)
 from torch_diverge.recorder.arguments import (
     GENERATOR,
     UNSUPPORTED,
@@ -43,12 +50,12 @@ def test_sum_over_a_different_dimension_of_the_same_tensor_is_not_an_introducer(
     a, b = trace_pair(lambda: torch.sum(SQUARE, dim=1), lambda: torch.sum(SQUARE, dim=0))
     r = analyze(a.entries, b.entries)
     assert r.first_candidate is None and r.counts[INTRODUCER] == 0
-    s = r.propagated[0]
-    assert s.name == "aten::sum" and s.classification == PROPAGATED
+    s = r.invocation_mismatches[0]
+    assert s.name == "aten::sum" and s.classification == INVOCATION_MISMATCH
     assert [i.equal for i in s.inputs] == [True]  # the tensor was identical
     assert [(c.name, c.equal) for c in s.arguments if c.equal is False] == [("dim", False)]
     assert "non-tensor arguments differ (dim)" in (s.reason or "")
-    assert r.status == "unresolved" and "outside the traced operations" in " ".join(r.notes)
+    assert r.outcome == "INCONCLUSIVE" and "not introducers" in " ".join(r.notes)
 
 
 def test_sum_over_a_dimension_that_changes_the_output_shape_names_the_argument() -> None:
@@ -78,7 +85,7 @@ def test_other_operator_arguments_are_not_mistaken_for_an_introducer(
     a, b = trace_pair(call_a, call_b)
     r = analyze(a.entries, b.entries)
     if name == "transpose dims":
-        assert r.status == "identical"  # contiguous() vs clone(): different ops, same values
+        assert r.outcome == "IDENTICAL"  # contiguous() vs clone(): different ops, same values
         return
     assert r.first_candidate is None, name
     assert r.counts[INTRODUCER] == 0
@@ -86,21 +93,19 @@ def test_other_operator_arguments_are_not_mistaken_for_an_introducer(
 
 def test_the_same_arguments_and_a_differing_output_is_still_an_introducer() -> None:
     def noisy() -> None:
-        g = torch.Generator().manual_seed(int.from_bytes(__import__("os").urandom(4), "little"))
-        torch.randn(4, generator=g)
+        noisy_op.noisy_add(SQUARE)
 
     a, b = trace_pair(noisy, noisy)
     r = analyze(a.entries, b.entries)
-    assert r.first_candidate is not None and r.first_candidate.name == "aten::randn"
-    assert r.first_candidate.arguments and all(c.equal is True for c in r.first_candidate.arguments)
-    assert any("generator" in m for m in r.missing_evidence)
+    assert r.first_candidate is not None and r.first_candidate.name == "tdtest::noisy_add"
+    assert all(c.equal is True for c in r.first_candidate.arguments)
 
 
 def test_identical_arguments_are_recorded_and_matching() -> None:
     a, b = trace_pair(lambda: torch.sum(X, dim=1), lambda: torch.sum(X, dim=1, keepdim=True))
     assert analyze(a.entries, b.entries).first_candidate is None  # (3,) vs (3, 1): other path
     a, b = trace_pair(lambda: torch.sum(X, dim=1, keepdim=True), lambda: torch.sum(X, dim=1, keepdim=True))
-    assert analyze(a.entries, b.entries).status == "identical"
+    assert analyze(a.entries, b.entries).outcome == "IDENTICAL"
     total = next(e for e in a.entries if e.name == "aten::sum")
     assert total.arguments_captured and total.arguments["dim"] == "seq:[i:1]"
     assert total.arguments["keepdim"] == "b:1"
@@ -117,7 +122,7 @@ def test_arguments_that_differ_make_the_call_propagated_not_an_introducer() -> N
     a = [_with_args(op(0, "aten::sum", ["x"], ["s"], "m"), dim="seq:[i:1]")]
     b = [_with_args(op(0, "aten::sum", ["x"], ["t"], "m"), dim="seq:[i:0]")]
     r = analyze(a, b)
-    assert r.counts[PROPAGATED] == 1 and r.first_candidate is None
+    assert r.counts[INVOCATION_MISMATCH] == 1 and r.first_candidate is None
 
 
 def test_an_argument_without_a_canonical_form_is_unresolved_never_equal() -> None:
@@ -133,7 +138,7 @@ def test_an_argument_without_a_canonical_form_is_unresolved_never_equal() -> Non
 def test_a_missing_argument_is_a_difference() -> None:
     a = [_with_args(op(0, "aten::foo", ["x"], ["s"], "m"), dim="i:1")]
     b = [_with_args(op(0, "aten::foo", ["x"], ["t"], "m"))]
-    assert analyze(a, b).counts[PROPAGATED] == 1
+    assert analyze(a, b).counts[INVOCATION_MISMATCH] == 1
 
 
 def test_arguments_that_differ_but_leave_the_output_equal_are_absorbed() -> None:
@@ -237,5 +242,5 @@ def test_a_python_scalar_operand_is_an_argument_not_a_tensor() -> None:
     mul = next(e for e in a.entries if e.name == "aten::mul")
     assert len(mul.inputs) == 1 and mul.arguments == {"other": "f:" + (2.0).hex()}
     r = analyze(a.entries, b.entries)
-    assert r.first_candidate is None and r.counts[PROPAGATED] == 1
-    assert "(other)" in (r.propagated[0].reason or "")
+    assert r.first_candidate is None and r.counts[INVOCATION_MISMATCH] == 1
+    assert "(other)" in (r.invocation_mismatches[0].reason or "")

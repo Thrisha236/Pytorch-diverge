@@ -268,7 +268,7 @@ def _print_replay(console: Console, r: ReplayResult) -> None:
     if not r.diverged:
         console.print("[green]The two replays are bitwise identical.[/green]")
         return
-    if r.causal and r.causal.status != "no_op_trace":
+    if r.causal and r.causal.outcome != "NOT_COMPARABLE":
         for line in format_chain(r.causal):
             console.print(line, soft_wrap=True, markup=False, highlight=False)
     if r.first_divergent_op:

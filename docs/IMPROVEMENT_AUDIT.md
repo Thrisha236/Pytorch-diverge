@@ -621,6 +621,16 @@ undeclared writers beyond batch norm.
 | Scalar and non-tensor arguments | `recorder/arguments.py` gives exact canonical text for supported values; the analysis compares them. Same tensors with a different `dim`, flag, scalar or dtype is `PROPAGATED_DIVERGENCE` (or unresolved when the shape changes), never an introducer. Unsupported objects are never compared by `repr` and make the call unresolved. Arguments are part of the evidence used to pair calls | `tests/unit/test_causal_arguments.py`: the `torch.sum(dim=...)` case, eight other operators, canonical-form tests, synthetic cases |
 | Partially initialised `torch.empty` buffers | Per-storage tracking of written byte ranges (dense writes only); partly written tensors are `partially_initialized` and not comparable, untouched ones `uninitialized`, fully written ones fingerprinted. Conservative where a write's position is unknown | `tests/unit/test_partial_init.py`: fully uninitialised, fully written, partially written, views into partial buffers, a complete write after a partial one, strided and padded cases, address reuse |
 
+#### P3 semantic hardening (second follow-up)
+
+| Change | Detail |
+|---|---|
+| `INVOCATION_MISMATCH` | Matching tensor inputs with different non-tensor arguments is its own label and is neither an introducer nor propagation |
+| Random-number state | CPU generator state (explicit or default) is read before every random op and compared as an input. Equal state and a differing output can still be an introducer; differing state is propagation. Other devices: unresolved, stated in the report. **Consequence:** an OS-seeded `torch.randn` no longer models a racing kernel, so the fixtures now use a custom operator (`tests/fixtures/noisy_op.py`) with a non-deterministic kernel |
+| Outcomes | `IDENTICAL`, `DIVERGENCE_FOUND`, `INCONCLUSIVE`, `NOT_COMPARABLE`; `confidence` is only set for a finding (replaces `status` and `confidence: none`) |
+| Undefined memory | An op that reads an uninitialised or partly written buffer is unresolved (not matching, not an introducer); overwrites (`copy_`, `fill_`, `zero_`, `out=`) and view-only ops are not reads |
+| Tests | `tests/unit/test_causal_hardening.py` (26) plus updates to the P3 tests for the new outcomes and the new noise source |
+
 Ledger of the independent reviews (three read-only agents) against the final code:
 
 | Reviewer finding | Status |

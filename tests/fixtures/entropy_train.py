@@ -1,17 +1,18 @@
 """Training script with a non-deterministic *operation*, for causal-analysis tests.
 
-At `--noise-step` the `noise` module draws its noise with `torch.randn` from a generator seeded by
-OS entropy. That op has no tensor inputs, so (like a racing GPU kernel) a difference in its output
-cannot be explained by anything earlier: it is the introducer, and the add, the activation and the
-second layer after it only carry the difference. Expected: module `noise`, op `aten::randn`.
+At `--noise-step` the `noise` module calls `tdtest::noisy_add`, a custom operator whose kernel adds
+noise from OS entropy (see noisy_op.py). Its tensor inputs, arguments and generator state are the
+same in two runs while its output differs, like a racing GPU kernel, so it is the introducer; the
+activation and the second layer after it only carry the difference.
+Expected: module `noise`, op `tdtest::noisy_add`.
 """
 
 from __future__ import annotations
 
 import argparse
-import os
 import random
 
+import noisy_op
 import numpy as np
 import torch
 
@@ -26,8 +27,7 @@ class Noise(torch.nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if not self.active:
             return x
-        g = torch.Generator().manual_seed(int.from_bytes(os.urandom(4), "little"))
-        return x + torch.randn(x.shape[-1], generator=g) * 1e-3
+        return noisy_op.noisy_add(x)
 
 
 class Net(torch.nn.Module):

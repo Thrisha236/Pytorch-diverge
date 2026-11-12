@@ -32,20 +32,20 @@ def test_run_names_the_introducer_and_separates_it_from_propagation(
     out, _ = run_dir
     data = json.loads((out / "diagnosis.json").read_text(encoding="utf8"))
     causal = CausalAnalysis.model_validate(data["replay"]["causal"])
-    assert causal.status == "candidate_found" and causal.confidence == "high"
+    assert causal.outcome == "DIVERGENCE_FOUND" and causal.confidence == "high"
     assert causal.first_candidate is not None
-    assert (causal.first_candidate.name, causal.first_candidate.module) == ("aten::randn", "noise")
+    assert (causal.first_candidate.name, causal.first_candidate.module) == ("tdtest::noisy_add", "noise")
     assert causal.counts["DIVERGENCE_INTRODUCER_CANDIDATE"] == 1
-    assert {p.name for p in causal.propagated} >= {"aten::add", "aten::relu"}
+    assert {p.name for p in causal.propagated} >= {"aten::relu", "aten::addmm"}
     c = data["classification"]
-    assert (c["op"], c["module"]) == ("aten::randn", "noise")
+    assert (c["op"], c["module"]) == ("tdtest::noisy_add", "noise")
     assert c["attribution"] == "introducer_candidate" and c["attribution_confidence"] == "high"
 
 
 def test_the_terminal_output_shows_the_evidence_chain(run_dir: tuple[Path, str]) -> None:
     _, text = run_dir
     assert "Last matching operation" in text
-    assert "First candidate introducer" in text and "aten::randn" in text
+    assert "First candidate introducer" in text and "tdtest::noisy_add" in text
     assert "Propagated differences" in text
 
 
@@ -55,7 +55,7 @@ def test_the_html_report_shows_the_evidence_chain_and_no_tensor_values(
     out, _ = run_dir
     html = (out / "report.html").read_text(encoding="utf8")
     for needle in ("Evidence chain", "First candidate introducer", "Last matching operation",
-                   "Propagated differences", "aten::randn", "evidence, not proof"):
+                   "Propagated differences", "tdtest::noisy_add", "evidence, not proof"):
         assert needle in html, needle
     assert "tensor(" not in html
 
@@ -66,7 +66,7 @@ def test_replay_prints_the_chain_for_a_supplied_script(run_dir: tuple[Path, str]
         app, ["replay", str(out), "--step", "1", "--script", SCRIPT, "--", "--noise-step", "1"]
     )
     assert res.exit_code == 1, res.output
-    assert "First candidate introducer" in res.output and "aten::randn" in res.output
+    assert "First candidate introducer" in res.output and "tdtest::noisy_add" in res.output
 
 
 def test_a_difference_that_enters_outside_the_traced_ops_is_not_called_an_introducer(
@@ -80,9 +80,9 @@ def test_a_difference_that_enters_outside_the_traced_ops_is_not_called_an_introd
     assert res.exit_code == 1, res.output
     data = json.loads((out / "diagnosis.json").read_text(encoding="utf8"))
     causal = CausalAnalysis.model_validate(data["replay"]["causal"])
-    assert causal.first_candidate is None and causal.status == "unresolved"
+    assert causal.first_candidate is None and causal.outcome == "INCONCLUSIVE"
     assert "outside the traced operations" in " ".join(causal.notes)
     c = data["classification"]
-    assert c["attribution"] == "first_difference" and c["attribution_confidence"] == "none"
+    assert c["attribution"] == "first_difference" and c["attribution_confidence"] is None
     assert (c["op"], c["module"]) == ("aten::add", "noise")  # still where it first shows up
     assert "Caution" in res.output

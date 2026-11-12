@@ -30,6 +30,8 @@ Six layers, from most controlled to most realistic:
    made by NumPy: the traced add only receives it, so no introducer is claimed).
 5. `test_causal_arguments.py`: non-tensor arguments. Same tensors with a different `dim`, `keepdim`,
    scalar or dtype must not be an introducer; canonical forms are exact and never `repr`-based.
+7. `test_causal_hardening.py`: invocation mismatches, generator state, the four outcomes, reads of
+   undefined memory.
 6. `test_partial_init.py`: `torch.empty` buffers that are unwritten, fully written, partly written,
    viewed, completed later, written through strided slices, reused at the same address.
 
