@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import random
 import time
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
@@ -16,12 +16,19 @@ from typing import Any
 import numpy as np
 import torch
 
+from torch_diverge.checkpoint import CHECKPOINT_FORMAT
 from torch_diverge.env import capture_env
 from torch_diverge.fingerprint import (
     HASH_VERSION,
     fingerprint_format,
     hash_nested,
     unhashable_marker,
+)
+from torch_diverge.state import (
+    StateRegistry,
+    add_loader_generator,
+    default_registry,
+    register_known,
 )
 from torch_diverge.store import LoaderInfo, RunStore, StepRecord
 
@@ -44,6 +51,9 @@ def install_loader_probe() -> None:
     def init(self: Any, *args: Any, **kwargs: Any) -> None:
         original(self, *args, **kwargs)
         sampler_generator = getattr(self.sampler, "generator", None)
+        for generator in (self.generator, sampler_generator):
+            if isinstance(generator, torch.Generator):
+                add_loader_generator(generator)  # its state is part of every checkpoint
         _LOADERS.append(
             LoaderInfo(
                 num_workers=self.num_workers,
@@ -82,9 +92,20 @@ class CoarseRecorder:
         optimizer: torch.optim.Optimizer,
         ckpt_every: int = 1,
         max_steps: int | None = None,
+        registry: StateRegistry | None = None,
+        scheduler: object = None,
+        scaler: object = None,
+        ema: object = None,
+        state: Mapping[str, object] | None = None,
+        save_batch: bool = True,
+        include_grads: bool = False,
     ) -> None:
         self.model = model
         self.optimizer = optimizer
+        self.registry = registry if registry is not None else default_registry
+        register_known(self.registry, scheduler=scheduler, scaler=scaler, ema=ema, **(state or {}))
+        self.save_batch = save_batch
+        self.include_grads = include_grads  # also checkpoint .grad (for gradient accumulation)
         self.ckpt_every = max(1, ckpt_every)
         self.max_steps = max_steps  # guard: end the process after this many recorded steps
         self._recorded = 0
@@ -93,6 +114,7 @@ class CoarseRecorder:
         self.store.update_meta(
             {
                 "ckpt_every": self.ckpt_every,
+                "checkpoint_format": CHECKPOINT_FORMAT,
                 # Runs recorded with a different hash definition are never compared.
                 "fingerprint_version": HASH_VERSION,
                 "fingerprint": fingerprint_format(),
@@ -105,8 +127,15 @@ class CoarseRecorder:
         # user's training, so such a value gets an "unhashable:" marker and is reported instead.
         self._unhashable: dict[str, str] = {}
         self._unhashable_saved = 0
+        self._skipped_saved: dict[str, str] = {}
         # Grads are usually zeroed inside the step, so grab them just before optimizer.step().
-        optimizer.register_step_pre_hook(self._on_optimizer_step)
+        self._hook: Any = optimizer.register_step_pre_hook(self._on_optimizer_step)
+
+    def close(self) -> None:
+        """Remove the optimizer hook. Safe to call more than once."""
+        if self._hook is not None:
+            self._hook.remove()
+            self._hook = None
 
     def _hash(self, field: str, obj: object) -> str:
         try:
@@ -114,6 +143,30 @@ class CoarseRecorder:
         except Exception as exc:  # noqa: BLE001  tracing must not crash the training run
             self._unhashable.setdefault(field, f"{type(exc).__name__}: {exc}")
             return unhashable_marker(exc)
+
+    def _checkpoint(
+        self, step: int, rng: dict[str, Any], batch: object, batch_hash: str | None
+    ) -> None:
+        """State *before* the step, in format 2. The batch is kept only when it is plain tensors
+        and numbers (and `save_batch` is on); replay checks it against `batch_hash` either way."""
+        captured = self.registry.capture(snapshot=False)  # written out right away: no copy needed
+        ckpt: dict[str, Any] = {
+            "step": step,
+            "model": self.model.state_dict(),
+            "optimizer": self.optimizer.state_dict(),
+            "rng": rng,
+            "batch_hash": batch_hash,
+            "state": captured.safe,
+            "state_skipped": captured.skipped,
+        }
+        if self.save_batch and batch is not None:
+            ckpt["batch"] = batch
+        if self.include_grads:
+            ckpt["grads"] = [p.grad for p in self.model.parameters()]
+        self.store.save_checkpoint(step, ckpt, trusted=captured.trusted or None)
+        if captured.skipped != self._skipped_saved:
+            self.store.update_meta({"state_skipped": captured.skipped})
+            self._skipped_saved = dict(captured.skipped)
 
     def _grads(self) -> list[torch.Tensor | None]:
         return [p.grad for p in self.model.parameters()]
@@ -131,16 +184,7 @@ class CoarseRecorder:
         rng_hash = self._hash("rng", rng)
         batch_hash = self._hash("batch", batch) if batch is not None else None
         if step % self.ckpt_every == 0:
-            self.store.save_checkpoint(
-                step,
-                {
-                    "step": step,
-                    "model": self.model.state_dict(),
-                    "optimizer": self.optimizer.state_dict(),
-                    "rng": rng,
-                    "batch": batch,
-                },
-            )
+            self._checkpoint(step, rng, batch, batch_hash)
 
         # The step API has no loss argument, so record the first scalar that backward() runs on.
         loss: list[float] = []
@@ -170,6 +214,11 @@ class CoarseRecorder:
             grad_hash=self._grad_hash or self._hash("grad", self._grads()),
             optimizer_state_hash=self._hash("optimizer", self.optimizer.state_dict()),
             wall_time=time.perf_counter() - t0,
+            extra_state_hash=(
+                self._hash("extra_state", self.registry.collect())
+                if self.registry.has_state()
+                else None
+            ),
         )
         if len(self._unhashable) != self._unhashable_saved:
             self.store.update_meta({"unhashable": self._unhashable})

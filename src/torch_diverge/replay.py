@@ -22,6 +22,7 @@ from typing import Any, Literal
 import torch
 from pydantic import BaseModel
 
+from torch_diverge.checkpoint import CHECKPOINT_FORMAT, UnsafeStateError
 from torch_diverge.fingerprint import (
     HASH_VERSION,
     UnsupportedValueError,
@@ -31,12 +32,19 @@ from torch_diverge.fingerprint import (
 )
 from torch_diverge.recorder.coarse import restore_rng_states
 from torch_diverge.recorder.fine import FineEntry, FineLog, FineRecorder
+from torch_diverge.state import StateError, StateRegistry, default_registry
 from torch_diverge.store import RunStore
 
 ENV_REPLAY_RUN = "TORCH_DIVERGE_REPLAY_RUN"
 ENV_REPLAY_STEP = "TORCH_DIVERGE_REPLAY_STEP"
 ENV_REPLAY_LOG = "TORCH_DIVERGE_REPLAY_LOG"
 ENV_REPLAY_STACK_SEQ = "TORCH_DIVERGE_REPLAY_STACK_SEQ"
+# Set to "1" to let a replay read pickled (trusted) custom state from the recording.
+ENV_TRUST_CHECKPOINTS = "TORCH_DIVERGE_TRUST_CHECKPOINTS"
+
+PreStepState = Literal[
+    "matches_recording", "differs_from_recording", "differs_between_replays", "unknown"
+]
 
 _NONDETERMINISTIC = re.compile(r"(\w+) does not have a deterministic implementation")
 
@@ -78,6 +86,10 @@ class ReplayResult(BaseModel):
     fallback_reason: str | None = None
     # Operation outputs that could not be fingerprinted: a difference there is not detected.
     unhashable_outputs: int = 0
+    # Did the replayed step start from the state the recording had before it? Steps between the
+    # restored checkpoint and the target run unlogged, so non-determinism there would otherwise
+    # be blamed on the target step.
+    pre_step_state: PreStepState = "unknown"
 
 
 def hash_or_marker(obj: object) -> str:
@@ -154,11 +166,19 @@ class ReplayRecorder:
         model: torch.nn.Module,
         optimizer: torch.optim.Optimizer,
         stack_seq: int | None = None,
+        registry: StateRegistry | None = None,
+        trust_checkpoints: bool | None = None,
     ) -> None:
         self.store = RunStore(run_dir)
         self.target = target
         self.log_path = Path(log_path)
         self.model, self.optimizer = model, optimizer
+        self.registry = registry if registry is not None else default_registry
+        self.trust = (
+            trust_checkpoints
+            if trust_checkpoints is not None
+            else os.environ.get(ENV_TRUST_CHECKPOINTS) == "1"
+        )
         self.restore_step = _restore_step(self.store, target)
         self.fine = FineRecorder(model, optimizer, stack_seq=stack_seq)
 
@@ -166,11 +186,46 @@ class ReplayRecorder:
         verify_batch(step, batch, expected)
 
     def _restore(self, batch: object) -> None:
-        ckpt = self.store.load_checkpoint(self.restore_step)
-        self._check_batch(self.restore_step, batch, hash_or_marker(ckpt["batch"]))
+        try:
+            ckpt = self.store.load_checkpoint(self.restore_step, trust=self.trust)
+        except UnsafeStateError as exc:
+            raise ReplayError(str(exc)) from exc
+        missing = [k for k in ("model", "optimizer", "rng") if k not in ckpt]
+        if missing:
+            raise ReplayError(
+                f"the checkpoint at step {self.restore_step} lacks {missing}: "
+                f"{ckpt.get('dropped', 'it was not saved')}"
+            )
+        expected = ckpt.get("batch_hash")
+        if expected is None and "batch" in ckpt:
+            expected = hash_or_marker(ckpt["batch"])
+        self._check_batch(self.restore_step, batch, expected)
         self.model.load_state_dict(ckpt["model"])
         self.optimizer.load_state_dict(ckpt["optimizer"])
-        restore_rng_states(ckpt["rng"])
+        try:
+            self.registry.restore(
+                ckpt.get("state", {}),
+                ckpt.get("trusted_state", {}),
+                trusted_names=ckpt.get("trusted_names", ()),
+                allow_trusted=self.trust,
+                skipped=ckpt.get("state_skipped"),
+            )
+        except StateError as exc:
+            raise ReplayError(str(exc)) from exc
+        if "grads" in ckpt:  # gradients carried in from earlier micro-steps
+            for p, g in zip(self.model.parameters(), ckpt["grads"], strict=True):
+                p.grad = None if g is None else g.clone()
+        restore_rng_states(ckpt["rng"])  # last, so nothing above can consume random numbers
+
+    def _pre_state(self, step: int) -> tuple[str, bool | None]:
+        """Fingerprint of the model now, and whether it equals the recorded state after the
+        previous recorded step (None when there is nothing to compare with)."""
+        now = hash_or_marker(self.model.state_dict())
+        earlier = [r for r in self.store.read_steps() if r.step < step]
+        if not earlier or is_unhashable(now):
+            return now, None
+        expected = max(earlier, key=lambda r: r.step).param_hash
+        return now, None if is_unhashable(expected) else now == expected
 
     @contextmanager
     def step(self, step: int, batch: object = None) -> Iterator[None]:
@@ -185,10 +240,14 @@ class ReplayRecorder:
         if step > self.restore_step:
             recorded = {r.step: r for r in self.store.read_steps()}.get(step)
             self._check_batch(step, batch, recorded.batch_hash if recorded else None)
+        pre_hash, pre_matches = self._pre_state(step)
         with self.fine.record():
             yield
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
-        self.log_path.write_text(self.fine.log(step).model_dump_json(), encoding="utf8")
+        log = self.fine.log(step).model_copy(
+            update={"pre_state_hash": pre_hash, "pre_state_matches_record": pre_matches}
+        )
+        self.log_path.write_text(log.model_dump_json(), encoding="utf8")
         sys.exit(0)  # the step is recorded; skip the rest of the script
 
 
@@ -197,6 +256,18 @@ def _restore_step(store: RunStore, target: int) -> int:
     if not usable:
         raise ReplayError(f"no checkpoint at or before step {target} in {store.path}")
     return max(usable)
+
+
+def _pre_step_state(first: FineLog, second: FineLog) -> PreStepState:
+    a, b = first.pre_state_hash, second.pre_state_hash
+    if a and b and not is_unhashable(a) and not is_unhashable(b) and a != b:
+        return "differs_between_replays"
+    flags = [first.pre_state_matches_record, second.pre_state_matches_record]
+    if any(f is False for f in flags):
+        return "differs_from_recording"
+    if all(f is True for f in flags):
+        return "matches_recording"
+    return "unknown"
 
 
 def _run_once(
@@ -240,11 +311,14 @@ def replay_step(
     timeout: float | None = None,
     env: dict[str, str] | None = None,
     tag: str = "",
+    trust_checkpoints: bool | None = None,
 ) -> ReplayResult:
     """Replay `step` of run `run_dir` twice by re-running `command`, and compare the logs.
 
     `env` adds environment variables to both processes (used to apply a fix); `tag` keeps the
-    output files of such variants apart from the plain replay.
+    output files of such variants apart from the plain replay. `trust_checkpoints` lets the
+    replay read pickled custom state from the recording (default: the environment variable
+    TORCH_DIVERGE_TRUST_CHECKPOINTS); only use it for recordings you made yourself.
     """
     store = RunStore(run_dir)
     version = store.fingerprint_version()
@@ -255,12 +329,23 @@ def replay_step(
             f"this run was recorded with fingerprint format v{version}, but this torch-diverge "
             f"uses v{HASH_VERSION}, so its recorded hashes cannot be checked; record the run again"
         )
+    if (store.path / "meta.json").exists() and store.checkpoint_format() != CHECKPOINT_FORMAT:
+        raise ReplayError(
+            f"this run was recorded with checkpoint format v{store.checkpoint_format()}, but this "
+            f"torch-diverge uses v{CHECKPOINT_FORMAT}; old checkpoints are never loaded because "
+            "that needs unrestricted unpickling. Record the run again."
+        )
     restore = _restore_step(store, step)
     out_dir = store.path / "replay"
     out_dir.mkdir(exist_ok=True)
+    if trust_checkpoints is None:
+        trust_checkpoints = os.environ.get(ENV_TRUST_CHECKPOINTS) == "1"
+    run_env = {**(env or {}), **({ENV_TRUST_CHECKPOINTS: "1"} if trust_checkpoints else {})}
 
     logs = [
-        _run_once(store, step, command, out_dir / f"step_{step:06d}{tag}_run{i}.json", env, cwd, timeout)
+        _run_once(
+            store, step, command, out_dir / f"step_{step:06d}{tag}_run{i}.json", run_env, cwd, timeout
+        )
         for i in (1, 2)
     ]
     first, second = logs
@@ -274,6 +359,7 @@ def replay_step(
         first_divergent_module=module,
         fallback_reason=first.fallback_reason or second.fallback_reason,
         unhashable_outputs=max(count_unhashable(first.entries), count_unhashable(second.entries)),
+        pre_step_state=_pre_step_state(first, second),
     )
     (out_dir / f"step_{step:06d}{tag}.json").write_text(
         result.model_dump_json(indent=2), encoding="utf8"

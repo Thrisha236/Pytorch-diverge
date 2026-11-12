@@ -40,6 +40,10 @@ class FineLog(BaseModel):
     entries: list[FineEntry]
     fallback_reason: str | None = None
     stack: list[str] | None = None  # Python stack of the op at `stack_seq`, if requested
+    # Replay only: fingerprint of the model state the replayed step started from, and whether it
+    # equals the recorded state after the previous step (None: not checked).
+    pre_state_hash: str | None = None
+    pre_state_matches_record: bool | None = None
 
 
 def _user_stack() -> list[str]:

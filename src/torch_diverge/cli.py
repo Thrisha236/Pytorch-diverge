@@ -168,6 +168,18 @@ def replay(
     run_dir: Path,
     step: Annotated[int, typer.Option("--step", help="Step to replay (usually the first one).")],
     command: Annotated[list[str] | None, typer.Argument(help="Training command, after `--`.")] = None,
+    yes: Annotated[
+        bool,
+        typer.Option("--yes", "-y", help="Run the command recorded with the run without asking."),
+    ] = False,
+    trust_checkpoints: Annotated[
+        bool,
+        typer.Option(
+            "--trust-checkpoints",
+            help="Also load pickled custom state (registered with trusted=True). Only for "
+            "recordings you made yourself.",
+        ),
+    ] = False,
 ) -> None:
     """Replay one step of a recorded run twice and find the first divergent operation.
 
@@ -180,8 +192,19 @@ def replay(
     if not cmd:
         console.print("[red]No training command given and none recorded for this run.[/red]")
         raise typer.Exit(code=2)
+    if not command and not yes:
+        # The recorded command comes from the run directory, which may have been sent by someone
+        # else: show it, and do not run it unless the user says so.
+        console.print("This run records the training command:", markup=False)
+        console.print("  " + " ".join(cmd), soft_wrap=True, markup=False, highlight=False)
+        console.print(
+            "Replay would run it twice. Pass --yes to run the recorded command, or give your own "
+            "command after `--`.",
+            soft_wrap=True, markup=False, style="red",
+        )
+        raise typer.Exit(code=2)
     try:
-        result = replay_step(run_dir, step, cmd)
+        result = replay_step(run_dir, step, cmd, trust_checkpoints=trust_checkpoints or None)
     except ReplayError as exc:
         console.print(f"Replay failed: {exc}", markup=False, style="red")
         raise typer.Exit(code=2) from exc
@@ -213,6 +236,18 @@ def _print_replay(console: Console, r: ReplayResult) -> None:
         console.print(
             f"Warning: {r.unhashable_outputs} operation output(s) could not be fingerprinted; "
             "differences there are not detected.",
+            soft_wrap=True, markup=False, style="yellow",
+        )
+    if r.pre_step_state == "differs_between_replays":
+        console.print(
+            "Warning: the two replays already differed before this step began, so the operation "
+            "below may only be where an earlier difference shows up.",
+            soft_wrap=True, markup=False, style="yellow",
+        )
+    elif r.pre_step_state == "differs_from_recording":
+        console.print(
+            "Warning: the state before this step does not equal the recorded state after the "
+            "previous step; something outside the registered state may differ.",
             soft_wrap=True, markup=False, style="yellow",
         )
     if not r.diverged:

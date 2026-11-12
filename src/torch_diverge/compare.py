@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import struct
 from pathlib import Path
 from typing import Any, Literal
 
@@ -12,8 +13,12 @@ from torch_diverge.env import diff_env
 from torch_diverge.fingerprint import UNHASHABLE_PREFIX, is_unhashable
 from torch_diverge.store import RunStore, StepRecord
 
-# Fields that mark a step as divergent, in reporting order.
-COMPARED_FIELDS = ("batch_hash", "rng_hash", "param_hash", "grad_hash")
+# Fields that mark a step as divergent, in reporting order. The optimizer state, the registered
+# extra state and the loss are compared too: they can differ before any parameter does.
+COMPARED_FIELDS = (
+    "batch_hash", "rng_hash", "param_hash", "grad_hash",
+    "optimizer_state_hash", "extra_state_hash", "loss",
+)
 
 Status = Literal["identical", "diverged", "incomparable", "step_mismatch"]
 
@@ -64,8 +69,20 @@ def _differs(x: str | None, y: str | None) -> bool:
     return x != y
 
 
+def _loss_differs(x: float | None, y: float | None) -> bool:
+    """Bitwise: 0.0 and -0.0 differ, two NaNs of the same bits do not; a loss on one side only
+    is a difference."""
+    if x is None or y is None:
+        return (x is None) != (y is None)
+    return struct.pack("<d", x) != struct.pack("<d", y)
+
+
 def _differing_fields(ra: StepRecord, rb: StepRecord) -> list[str]:
-    return [f for f in COMPARED_FIELDS if _differs(getattr(ra, f), getattr(rb, f))]
+    return [
+        f
+        for f in COMPARED_FIELDS
+        if (_loss_differs(ra.loss, rb.loss) if f == "loss" else _differs(getattr(ra, f), getattr(rb, f)))
+    ]
 
 
 def first_divergence(a: list[StepRecord], b: list[StepRecord]) -> tuple[int, list[str]] | None:
@@ -101,7 +118,9 @@ def step_table(a: list[StepRecord], b: list[StepRecord]) -> list[StepRow]:
     ]
 
 
-_HASH_FIELDS = ("batch_hash", "rng_hash", "param_hash", "grad_hash", "optimizer_state_hash")
+_HASH_FIELDS = (
+    "batch_hash", "rng_hash", "param_hash", "grad_hash", "optimizer_state_hash", "extra_state_hash"
+)
 
 
 def _unhashable_warnings(label: str, steps: list[StepRecord]) -> list[str]:

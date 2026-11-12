@@ -106,6 +106,7 @@ def _make(cause: Cause, evidence: str, cmp: CompareResult, **kw: object) -> Clas
 
 
 def _classify_data(cmp: CompareResult, loaders: list[LoaderInfo]) -> Classification:
+    known = "; ".join(f"DataLoader {i}: {li.describe()}" for i, li in enumerate(loaders))
     unseeded_workers = [
         li for li in loaders if li.num_workers > 0 and not li.has_worker_init_fn and not li.has_generator
     ]
@@ -113,19 +114,22 @@ def _classify_data(cmp: CompareResult, loaders: list[LoaderInfo]) -> Classificat
         return _make(
             Cause.DATA_WORKERS,
             f"Batches differ at step {cmp.step} and a DataLoader uses "
-            f"{unseeded_workers[0].num_workers} workers with no worker_init_fn or generator.",
+            f"{unseeded_workers[0].num_workers} workers with no worker_init_fn or generator. "
+            f"Recorded: {known}.",
             cmp,
         )
     if cmp.step == 0 and any(li.shuffle and not li.has_generator for li in loaders):
         return _make(
             Cause.DATA_SHUFFLE,
-            "Batches differ from step 0 and the DataLoader shuffles without a seeded generator.",
+            "Batches differ from step 0 and the DataLoader shuffles without a generator. "
+            f"Recorded: {known}.",
             cmp,
         )
     return _make(
         Cause.DATA,
         f"Batches differ at step {cmp.step}, but the recorded DataLoader settings don't show an "
-        "unseeded worker or shuffle.",
+        "unseeded worker or shuffle. A generator or worker_init_fn that is present may still not "
+        f"seed anything. Recorded: {known or 'no DataLoader was seen'}.",
         cmp,
     )
 

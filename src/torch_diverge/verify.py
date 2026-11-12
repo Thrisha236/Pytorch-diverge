@@ -211,10 +211,25 @@ def diagnose(
         stack_probe=lambda seq: capture_stack(run_a, step, seq, command, cwd=cwd),
     )
     verification = verify_fix(classification, run_a, command, cwd, max_steps=max_steps) if verify else None
+    note = None
+    if replay is not None and replay.pre_step_state == "differs_between_replays":
+        note = (
+            f"The two replays already differed before step {cmp.step} began (steps between the "
+            f"checkpoint at step {replay.restore_step} and the target run unrecorded), so the "
+            "operation named here may only be where an earlier difference shows up. Record with "
+            "--ckpt-every 1 to replay from the step itself."
+        )
+    elif replay is not None and replay.pre_step_state == "differs_from_recording":
+        note = (
+            f"The replayed state before step {cmp.step} does not equal the recorded state after "
+            "the previous step: something outside the registered state differs (or changes "
+            "parameters between steps). Register it with td.register_state."
+        )
     return Diagnosis(
         **ctx.model_dump(),
         compare=cmp,
         replay=replay,
         classification=classification,
         verification=verification,
+        note=note,
     )
