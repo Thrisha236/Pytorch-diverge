@@ -44,6 +44,8 @@ Add two lines to your training loop. They do nothing unless torch-diverge starte
 import torch_diverge as td
 
 td.auto(model=model, optimizer=optimizer)           # once, after building both
+# Extra state (scheduler, AMP scaler, EMA, generators, counters) is named explicitly, see
+# docs/state_and_checkpoints.md:  td.auto(..., scheduler=sched, scaler=scaler, ema=ema)
 for step, batch in enumerate(loader):
     with td.step(step, batch=batch):                # records fingerprints around one step
         loss = model(batch).loss
@@ -65,7 +67,7 @@ be compared (for example a run recorded nothing because the script never called 
 |---|---|
 | `torch-diverge run SCRIPT [--steps N] [--ckpt-every K] [--out DIR] -- ARGS` | record twice, compare, replay, classify, verify, report |
 | `torch-diverge compare runs/A runs/B` | compare two recorded runs (coarse level) |
-| `torch-diverge replay runs/ --step 7` | replay one step twice and find the first divergent op |
+| `torch-diverge replay runs/ --step 7 [--yes]` | replay one step twice and find the first divergent op; shows the recorded command and needs `--yes` to run it (or give your own after `--`) |
 | `torch-diverge report runs/ [--html FILE]` | show the saved diagnosis and write the HTML report |
 
 ### In pytest
@@ -133,8 +135,14 @@ the cause (ENV, DATA or SEEDING). For a divergence inside a step it points you t
 - **Replay needs a script** that calls `td.auto` and `td.step`, and the batch at the replayed
   step must match the recorded one. Models using in-place activations such as
   `ReLU(inplace=True)` do not work with the module hooks used in replay.
-- **Heuristics.** DataLoader "seeded" means a `worker_init_fn` or generator is present, not that it
-  actually seeds anything. Backward-pass module attribution is exact for sequential models only.
+- **Heuristics.** A DataLoader `worker_init_fn` or generator that is present is reported as
+  present; whether it seeds anything is reported as not verified. Backward-pass module attribution
+  is exact for sequential models only.
+- **State it is not told about is not restored.** Model, optimizer, RNGs and the batch fingerprint
+  are always saved; schedulers, scalers, EMA, generators and counters must be registered. Checkpoints
+  hold only tensors and plain values and are loaded without unpickling objects; runs recorded by
+  earlier versions must be recorded again to be replayed.
+  Details: [docs/state_and_checkpoints.md](docs/state_and_checkpoints.md).
 - **Divergence size** in replay comes from output statistics, not a tensor diff.
 - Some divergence comes from hardware differences and cannot be fixed; it is reported as ENV.
 

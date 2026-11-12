@@ -571,6 +571,25 @@ Still open: GPU behaviour (not run, no GPU); PyTorch's `coalesce()` can rewrite 
 unflagged COO tensor before it can be range-checked (reading raw indices needs a private API);
 M-12 unreproduced.
 
+### P2 Complete state and checkpointing (done 2026-11-12, uncommitted; checkpoint format 2)
+
+Spec of the result: `docs/state_and_checkpoints.md`.
+
+| Finding | What changed | Evidence |
+|---|---|---|
+| C-01 | Checkpoints are read with `weights_only=True`; format 2 holds tensors and plain values only; what cannot be stored is dropped and reported; trusted pickle is a separate file read only with `--trust-checkpoints` | test with a pickle payload that would write a file: refused, nothing runs |
+| H-06 | The batch is stored only when it is plain tensors/numbers, can be omitted (`save_batch=False`), and replay verifies against the stored batch fingerprint | tests |
+| M-05 | Registry (`td.register_state`, `td.auto(scheduler=, scaler=, ema=, state=)`) for schedulers, GradScaler, EMA, samplers, NumPy and torch generators, custom get/set; DataLoader generators auto-registered; optional `.grad` checkpointing | one restore test per component; end-to-end replay of a script using scheduler, NumPy generator, EMA and a counter |
+| H-04 | Optimizer-state fingerprint, registered-state fingerprint and loss are compared. A NaN/inf loss is now kept in `steps.jsonl` (it was written as `null`) | tests |
+| M-10 | Replay checks the state before the target step against the recording and between the two replays (`pre_step_state`); diagnoses carry a note | end-to-end tests incl. a noisy step between checkpoint and target |
+| M-08 | `CoarseRecorder.close()`; a second `td.auto()` closes the first recorder | tests |
+| H-01 | `replay` shows the recorded command and runs it only with `--yes`; a command typed after `--` is trusted | CLI tests |
+| DataLoader wording | Loaders are described as generator/hook present or absent, seed behaviour not verified | tests |
+
+Not done in P2: M-11 (`sys.exit` inside the step context; P4), multiple models/optimizers (GANs)
+beyond registering them by hand, CUDA RNG restore (the code path exists but nothing ran on a GPU), and
+the minimum PyTorch version question did not need an answer because format 2 needs no allow-list.
+
 ## Appendix A: held-out fixture suite (design)
 
 Blind-written fixtures, never read by whoever writes classifier rules. "Real on CPU" means the
