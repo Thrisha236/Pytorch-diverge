@@ -10,11 +10,12 @@ comes from non-determinism inside that step.
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import subprocess
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -22,8 +23,10 @@ from typing import Any, Literal
 import torch
 from pydantic import BaseModel
 
+from torch_diverge.capabilities import Capability, unsupported
 from torch_diverge.causal import CausalAnalysis, analyze
 from torch_diverge.checkpoint import CHECKPOINT_FORMAT, UnsafeStateError
+from torch_diverge.context import StepContext
 from torch_diverge.fingerprint import (
     HASH_VERSION,
     UnsupportedValueError,
@@ -31,6 +34,7 @@ from torch_diverge.fingerprint import (
     is_unhashable,
     unhashable_marker,
 )
+from torch_diverge.fixes import ENV_FIX, startup_applied
 from torch_diverge.recorder.coarse import restore_rng_states
 from torch_diverge.recorder.fine import FineEntry, FineLog, FineRecorder
 from torch_diverge.state import StateError, StateRegistry, default_registry
@@ -42,6 +46,8 @@ ENV_REPLAY_LOG = "TORCH_DIVERGE_REPLAY_LOG"
 ENV_REPLAY_STACK_SEQ = "TORCH_DIVERGE_REPLAY_STACK_SEQ"
 # Set to "1" to let a replay read pickled (trusted) custom state from the recording.
 ENV_TRUST_CHECKPOINTS = "TORCH_DIVERGE_TRUST_CHECKPOINTS"
+# "auto", "module" or "tensor": how the fine recorder attributes backward operations to modules.
+ENV_BACKWARD_HOOKS = "TORCH_DIVERGE_BACKWARD_HOOKS"
 
 PreStepState = Literal[
     "matches_recording", "differs_from_recording", "differs_between_replays", "unknown"
@@ -52,6 +58,78 @@ _NONDETERMINISTIC = re.compile(r"(\w+) does not have a deterministic implementat
 
 class ReplayError(RuntimeError):
     pass
+
+
+class UnsupportedConfigurationError(ReplayError):
+    """The run's recorded configuration cannot be replayed (see capabilities.py)."""
+
+
+class InplaceHookConflict(ReplayError):
+    """The replayed step failed because an in-place op met a module backward hook."""
+
+
+def explain_failure(stderr: str, reached_step: bool = True) -> str | None:
+    """A sentence the user can act on for a replay failure we recognise, else None."""
+    if not reached_step:
+        return (
+            "make sure the script calls td.auto(model=..., optimizer=...) once and wraps each "
+            "training step in `with td.step(step, batch=batch):`, and that it runs far enough to "
+            "reach the step"
+        )
+    if "does not have a deterministic implementation" in stderr:
+        return None  # handled separately (NondeterministicOpError)
+    if "BackwardHook" in stderr and "inplace" in stderr:
+        return (
+            "an in-place operation (for example `x += y` or F.relu(x, inplace=True) written "
+            "inside forward) conflicts with module backward hooks. torch-diverge repeats the "
+            "replay with tensor hooks automatically; if it still fails, set "
+            "TORCH_DIVERGE_BACKWARD_HOOKS=tensor"
+        )
+    if "KeyboardInterrupt" in stderr:
+        return (
+            "the training script was interrupted (KeyboardInterrupt) while it was being replayed; "
+            "nothing was recorded"
+        )
+    if "out of memory" in stderr.lower():
+        return (
+            "the replay ran out of memory; tracing keeps a fingerprint of every tensor of the "
+            "step, so use a smaller batch or replay on a smaller model"
+        )
+    missing = re.search(r"(?:ModuleNotFoundError|ImportError): .*?'([^']+)'", stderr)
+    if missing:
+        return (
+            f"the script could not import {missing.group(1)!r}: replay runs it from the current "
+            "directory in the current environment, so run `replay` where the script normally runs"
+        )
+    return None
+
+
+def write_atomic(path: Path, text: str) -> None:
+    """Publish `text` at `path` all at once: written to a temporary file, flushed and fsynced, then
+    renamed over the target. A reader (or a process that dies next) sees the old file or the whole
+    new one, never half of it."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp.unlink()
+        raise
+
+
+def _finish_process() -> None:
+    """End the replay process now. The step is logged; nothing the script does after this point
+    (its `finally` blocks, `atexit` handlers, final checkpoint saves, log flushes) may run, because
+    it could overwrite files from the original run."""
+    for stream in (sys.stdout, sys.stderr):
+        with contextlib.suppress(Exception):
+            stream.flush()
+    os._exit(0)
 
 
 _TAG = re.compile(r"[A-Za-z0-9._-]*")
@@ -140,6 +218,10 @@ class ReplayResult(BaseModel):
     pre_step_state: PreStepState = "unknown"
     # Which operation introduced the difference and which only carried it (causal.py).
     causal: CausalAnalysis | None = None
+    # Restrictions that applied to this replay (limited or untested capabilities, tracing limits).
+    capability_notes: list[str] = []
+    # What the pre-step check does and does not establish about the restored state.
+    restoration_notes: list[str] = []
 
 
 def hash_or_marker(obj: object) -> str:
@@ -218,7 +300,9 @@ class ReplayRecorder:
         stack_seq: int | None = None,
         registry: StateRegistry | None = None,
         trust_checkpoints: bool | None = None,
+        exit_fn: Callable[[], None] | None = None,
     ) -> None:
+        self._exit = exit_fn if exit_fn is not None else _finish_process
         self.store = RunStore(run_dir)
         self.target = target
         self.log_path = Path(log_path)
@@ -230,7 +314,12 @@ class ReplayRecorder:
             else os.environ.get(ENV_TRUST_CHECKPOINTS) == "1"
         )
         self.restore_step = _restore_step(self.store, target)
-        self.fine = FineRecorder(model, optimizer, stack_seq=stack_seq)
+        self.fine = FineRecorder(
+            model,
+            optimizer,
+            stack_seq=stack_seq,
+            backward_hooks=os.environ.get(ENV_BACKWARD_HOOKS, "auto"),  # type: ignore[arg-type]
+        )
 
     def _check_batch(self, step: int, batch: object, expected: str | None) -> None:
         verify_batch(step, batch, expected)
@@ -278,27 +367,31 @@ class ReplayRecorder:
         return now, None if is_unhashable(expected) else now == expected
 
     @contextmanager
-    def step(self, step: int, batch: object = None) -> Iterator[None]:
+    def step(self, step: int, batch: object = None) -> Iterator[StepContext]:
+        ctx = StepContext()  # disabled: replay records the step itself, whatever the script reports
         if step < self.restore_step:
-            yield
+            yield ctx
             return
         if step == self.restore_step:
             self._restore(batch)
         if step != self.target:
-            yield
+            yield ctx
             return
         if step > self.restore_step:
             recorded = {r.step: r for r in self.store.read_steps()}.get(step)
             self._check_batch(step, batch, recorded.batch_hash if recorded else None)
         pre_hash, pre_matches = self._pre_state(step)
         with self.fine.record():
-            yield
-        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            yield ctx
         log = self.fine.log(step).model_copy(
-            update={"pre_state_hash": pre_hash, "pre_state_matches_record": pre_matches}
+            update={
+                "pre_state_hash": pre_hash,
+                "pre_state_matches_record": pre_matches,
+                "fix_applied": startup_applied(),
+            }
         )
-        self.log_path.write_text(log.model_dump_json(), encoding="utf8")
-        sys.exit(0)  # the step is recorded; skip the rest of the script
+        write_atomic(self.log_path, log.model_dump_json())  # complete on disk before we may exit
+        self._exit()  # the step is recorded; skip the rest of the script, cleanup code included
 
 
 def _restore_step(store: RunStore, target: int) -> int:
@@ -306,6 +399,64 @@ def _restore_step(store: RunStore, target: int) -> int:
     if not usable:
         raise ReplayError(f"no checkpoint at or before step {target} in {store.path}")
     return max(usable)
+
+
+def _restoration_notes(
+    store: RunStore, restore: int, step: int, first: FineLog, second: FineLog
+) -> list[str]:
+    """Say what was actually verified about the state the replay started from."""
+    state = _pre_step_state(first, second)
+    notes = []
+    if state == "matches_recording":
+        notes.append(
+            "Model parameters and buffers matched the recording before the step. Optimizer "
+            "state, random-number state and registered state are restored from the checkpoint "
+            "but were not compared against the recording."
+        )
+    elif state == "unknown":
+        notes.append(
+            "The restored state could not be verified: there is no recorded state for the "
+            "previous step, or it could not be fingerprinted. Nothing here confirms that the "
+            "replay started where the original step did."
+        )
+    try:
+        outside = [s for s in store.read_meta().get("outside_step_changes", []) if restore < s <= step]
+    except FileNotFoundError:
+        outside = []
+    if outside:
+        notes.append(
+            f"Model state changed outside td.step before step(s) {outside}, between the restored "
+            "checkpoint and the replayed step. The script re-runs that code, but a change made "
+            "through a path the recorder cannot see (.data, NumPy views) is not checked."
+        )
+    return notes
+
+
+def _capabilities(store: RunStore) -> list[Capability]:
+    """The capabilities recorded with the run (none for runs recorded before they existed)."""
+    try:
+        raw = store.read_meta().get("capabilities", [])
+    except FileNotFoundError:
+        return []
+    return [Capability.model_validate(item) for item in raw]
+
+
+def _run_with_retry(
+    store: RunStore,
+    step: int,
+    command: list[str],
+    log_path: Path,
+    env: dict[str, str] | None,
+    cwd: str | Path | None,
+    timeout: float | None,
+    stack_seq: int | None = None,
+) -> tuple[FineLog, bool]:
+    """Run once; if an in-place op met a module backward hook, run again with tensor hooks."""
+    try:
+        return _run_once(store, step, command, log_path, env, cwd, timeout, stack_seq), False
+    except InplaceHookConflict:
+        tensor_env = {**(env or {}), ENV_BACKWARD_HOOKS: "tensor"}
+        return _run_once(store, step, command, log_path, tensor_env, cwd, timeout, stack_seq), True
 
 
 def _pre_step_state(first: FineLog, second: FineLog) -> PreStepState:
@@ -340,16 +491,42 @@ def _run_once(
     }
     if stack_seq is not None:
         full_env[ENV_REPLAY_STACK_SEQ] = str(stack_seq)
-    proc = subprocess.run(
-        command, check=False, env=full_env, cwd=cwd, timeout=timeout, capture_output=True, text=True
-    )
+    try:
+        proc = subprocess.run(
+            command, check=False, env=full_env, cwd=cwd, timeout=timeout, capture_output=True,
+            text=True,
+        )
+    except subprocess.TimeoutExpired as exc:
+        log_path.unlink(missing_ok=True)
+        raise ReplayError(
+            f"the replay timed out after {timeout:g} s and was stopped; raise --timeout, or replay "
+            "a step that is cheaper to re-run"
+        ) from exc
+    except OSError as exc:
+        raise ReplayError(f"could not start the training command {command[0]!r}: {exc}") from exc
+    except BaseException:  # KeyboardInterrupt in this process: subprocess.run has stopped the child
+        log_path.unlink(missing_ok=True)
+        raise
     if proc.returncode != 0:
         match = _NONDETERMINISTIC.search(proc.stderr)
         if match:
             raise NondeterministicOpError(match.group(1), proc.stderr[-2000:])
-        raise ReplayError(f"replay process failed (exit {proc.returncode}):\n{proc.stderr[-2000:]}")
+        hint = explain_failure(proc.stderr)
+        if hint and "BackwardHook" in proc.stderr and ENV_BACKWARD_HOOKS not in (env or {}):
+            raise InplaceHookConflict(
+                f"{hint[0].upper()}{hint[1:]}.\n\nreplay process failed (exit {proc.returncode}):\n"
+                f"{proc.stderr[-2000:]}"
+            )
+        raise ReplayError(
+            (f"{hint[0].upper()}{hint[1:]}.\n\n" if hint else "")
+            + f"replay process failed (exit {proc.returncode}):\n{proc.stderr[-2000:]}"
+        )
     if not log_path.exists():
-        raise ReplayError(f"the script never reached step {step}; nothing was recorded")
+        how = explain_failure("", reached_step=False) or ""
+        raise ReplayError(
+            f"the script never reached step {step}; nothing was recorded. "
+            f"{how[:1].upper()}{how[1:]}."
+        )
     return FineLog.model_validate_json(log_path.read_text(encoding="utf8"))
 
 
@@ -393,6 +570,14 @@ def replay_step(
             f"torch-diverge uses v{CHECKPOINT_FORMAT}; old checkpoints are never loaded because "
             "that needs unrestricted unpickling. Record the run again."
         )
+    caps = _capabilities(store)
+    blocked = unsupported(caps)
+    if blocked:
+        raise UnsupportedConfigurationError(
+            "this run cannot be replayed: "
+            + "; ".join(f"{c.name}: {c.detail}" for c in blocked)
+        )
+    notes = [f"{c.name}: {c.detail}" for c in caps if c.status in ("limited", "untested")]
     restore = _restore_step(store, step)
     out_dir = store.path / "replay"
     out_dir.mkdir(exist_ok=True)
@@ -400,12 +585,26 @@ def replay_step(
         trust_checkpoints = os.environ.get(ENV_TRUST_CHECKPOINTS) == "1"
     run_env = {**(env or {}), **({ENV_TRUST_CHECKPOINTS: "1"} if trust_checkpoints else {})}
 
-    logs = [
-        _run_once(
-            store, step, command, out_dir / f"step_{step:06d}{tag}_run{i}.json", run_env, cwd, timeout
+    retried = False
+    logs = []
+    for i in (1, 2):
+        log, again = _run_with_retry(
+            store, step, command, out_dir / f"step_{step:06d}{tag}_run{i}.json", run_env, cwd,
+            timeout,
         )
-        for i in (1, 2)
-    ]
+        retried = retried or again
+        logs.append(log)
+    if ENV_FIX in run_env and not all(log.fix_applied for log in logs):
+        raise ReplayError(
+            "the candidate fix was not applied in the replay process (torch_diverge could not "
+            "be imported at interpreter startup, so the fix flags never ran); a replay without "
+            "the fix cannot verify it"
+        )
+    if retried:
+        notes.append(
+            "backward_hooks: the first replay failed on an in-place operation inside forward(), so "
+            "it was repeated with tensor hooks (module-level backward entries are not recorded)"
+        )
     first, second = logs
     op = find_divergence(first.entries, second.entries, "op")
     module = find_divergence(first.entries, second.entries, "module")
@@ -419,10 +618,10 @@ def replay_step(
         unhashable_outputs=max(count_unhashable(first.entries), count_unhashable(second.entries)),
         pre_step_state=_pre_step_state(first, second),
         causal=analyze(first.entries, second.entries),
+        capability_notes=list(dict.fromkeys([*notes, *first.limits, *second.limits])),
+        restoration_notes=_restoration_notes(store, restore, step, first, second),
     )
-    (out_dir / f"step_{step:06d}{tag}.json").write_text(
-        result.model_dump_json(indent=2), encoding="utf8"
-    )
+    write_atomic(out_dir / f"step_{step:06d}{tag}.json", result.model_dump_json(indent=2))
     return result
 
 
@@ -441,7 +640,7 @@ def capture_stack(
     env = validate_env(env)
     out = store.path / "replay"
     out.mkdir(exist_ok=True)
-    log = _run_once(
+    log, _ = _run_with_retry(
         store, step, command, out / f"step_{step:06d}_stack.json", env, cwd, timeout, seq
     )
     return log.stack

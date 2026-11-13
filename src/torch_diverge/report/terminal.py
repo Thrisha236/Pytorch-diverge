@@ -5,6 +5,7 @@ from __future__ import annotations
 from rich.console import Console
 
 from torch_diverge.causal import format_chain
+from torch_diverge.report.redact import redact_text
 from torch_diverge.verify import Diagnosis
 
 
@@ -43,7 +44,7 @@ def headline(d: Diagnosis) -> str:
     text = f"First divergence at step {cmp.step}{_where(d)}."
     c = d.classification
     if c is None:
-        return text + (f" {d.note}" if d.note else "")
+        return text + (f" {redact_text(d.note)}" if d.note else "")
     text += f" Cause: {c.cause.value}."
     state = verdict(d)
     if state and d.verification:
@@ -83,7 +84,7 @@ def print_diagnosis(console: Console, d: Diagnosis) -> None:
         console.print(f"  Caution: {c.attribution_note}.", soft_wrap=True, markup=False, style="yellow")
     if d.replay and d.replay.causal:
         for line in format_chain(d.replay.causal):
-            console.print(f"  {line}", soft_wrap=True, markup=False, highlight=False)
+            console.print(f"  {redact_text(line)}", soft_wrap=True, markup=False, highlight=False)
     console.print(f"  Suggested fix: {c.suggested_fix}", soft_wrap=True)
     if d.verification:
         colour = {True: "green", False: "red", None: "yellow"}[d.verification.verified]
@@ -94,6 +95,6 @@ def print_diagnosis(console: Console, d: Diagnosis) -> None:
     if c.stack:
         console.print("  Stack of the divergent op:", soft_wrap=True)
         for frame in c.stack[-8:]:
-            console.print(f"    {frame}", soft_wrap=True, markup=False)
+            console.print(f"    {redact_text(frame)}", soft_wrap=True, markup=False)
     if d.note:
-        console.print(f"[yellow]{d.note}[/yellow]", soft_wrap=True)
+        console.print(f"[yellow]{redact_text(d.note)}[/yellow]", soft_wrap=True)

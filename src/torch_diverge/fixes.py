@@ -120,11 +120,22 @@ def fix_from_env() -> Fix | None:
     return Fix.model_validate_json(raw) if raw else None
 
 
+_STARTUP_APPLIED = False
+
+
+def startup_applied() -> bool:
+    """True once this process ran the fix at startup (sitecustomize). A child that could not import
+    torch_diverge early never sets it, which is how a fix that silently did not apply is caught."""
+    return _STARTUP_APPLIED
+
+
 def apply_from_env(startup: bool = False) -> None:
     """`startup=True` from sitecustomize; False from `td.auto()` (flags only)."""
+    global _STARTUP_APPLIED
     fix = fix_from_env()
     if fix is None:
         return
     if startup:
         apply_startup(fix)
+        _STARTUP_APPLIED = True
     apply_runtime_flags(fix)

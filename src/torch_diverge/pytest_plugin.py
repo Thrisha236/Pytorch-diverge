@@ -44,14 +44,14 @@ def _run_once(
     os.environ.pop(ENV_MAX_STEPS, None)
     if steps is not None:
         os.environ[ENV_MAX_STEPS] = str(steps)
-    td._recorder = None
+    td.close()
     try:
         func(**kwargs)
     except SystemExit as exc:  # the --steps guard ends the run with exit code 0
         if exc.code not in (None, 0):
             raise
     finally:
-        td._recorder = None
+        td.close()  # also removes the recorder's optimizer hook, which would otherwise leak
         for name, value in saved.items():
             if value is None:
                 os.environ.pop(name, None)

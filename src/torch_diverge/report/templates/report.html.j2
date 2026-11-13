@@ -46,7 +46,7 @@
 <body>
 <main>
   <h1>torch-diverge report</h1>
-  <p class="sub">{% if d.command %}<code>{{ d.command | join(' ') }}</code>{% endif %}</p>
+  <p class="sub">{% if command %}<code>{{ command }}</code>{% endif %}</p>
 
   <div class="card headline {{ state }}">{{ headline }}</div>
 
@@ -94,7 +94,7 @@
       <li class="intro"><span class="tag">First candidate introducer</span><br>
         <code>{{ e.name }}</code> in <code>{{ e.module or 'no module' }}</code>, {{ e.phase }} pass
         {% if e.module_call is not none %}(call {{ e.module_call }}){% endif %}
-        {% if e.site %}<br><span class="hash">{{ e.site }}</span>{% endif %}
+        {% if e.site %}<br><span class="hash">{{ red(e.site) }}</span>{% endif %}
         <br>Its inputs matched in both runs and its outputs differ
         {% if e.l2_delta is not none %}(|l2 delta| {{ '%.3g' % e.l2_delta }}){% endif %}.
         <div class="scroll"><table>
@@ -154,11 +154,11 @@
         {% if d.verification.method != 'n/a' %}<br><span class="sub">{{ d.verification.method }}</span>{% endif %}</dd>
     {% endif %}
   </dl>
-  {% if d.classification.stack %}<pre>{{ d.classification.stack | join('\n') }}</pre>{% endif %}
+  {% if d.classification.stack %}<pre>{{ red(d.classification.stack | join('\n')) }}</pre>{% endif %}
   </div>
   {% endif %}
 
-  {% if d.note %}<div class="card">{{ d.note }}</div>{% endif %}
+  {% if d.note %}<div class="card">{{ red(d.note) }}</div>{% endif %}
 
   {% if rows %}
   <h2>Steps</h2>

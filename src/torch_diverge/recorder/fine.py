@@ -63,6 +63,11 @@ class FineLog(BaseModel):
     # equals the recorded state after the previous step (None: not checked).
     pre_state_hash: str | None = None
     pre_state_matches_record: bool | None = None
+    # Restrictions that applied while this step was traced (for example: no module-level backward
+    # entries because the model has in-place activations).
+    limits: list[str] = []
+    # Replay only: did the candidate fix (if any) run at interpreter startup in this process?
+    fix_applied: bool | None = None
 
 
 def _user_stack() -> list[str]:
@@ -255,10 +260,23 @@ class FineRecorder:
         optimizer: torch.optim.Optimizer | None = None,
         stack_seq: int | None = None,
         cache_fingerprints: bool = True,
+        backward_hooks: Literal["auto", "module", "tensor"] = "auto",
     ):
+        if backward_hooks not in ("auto", "module", "tensor"):
+            raise ValueError(
+                f"backward_hooks must be 'auto', 'module' or 'tensor', not {backward_hooks!r}"
+            )
         self.model = model
         self.optimizer = optimizer
         self.stack_seq = stack_seq
+        # How backward operations are attributed to modules. "module" uses full module backward
+        # hooks, which wrap outputs in a view and so break in-place activations; "tensor" hooks the
+        # first output tensor of each module instead; "auto" picks "tensor" for models that contain
+        # in-place modules.
+        self.backward_hooks = backward_hooks
+        self.limits: list[str] = []
+        self._tensor_handles: list[Any] = []
+        self._hooked: dict[int, Any] = {}
         # Inputs are usually earlier outputs, so a fingerprint is reused while nothing has written
         # to the tensor: its version counter is unchanged AND no traced op has written to its
         # storage (the counter alone misses `_foreach_*_`, fused and batch-norm writes). Writes
@@ -506,8 +524,50 @@ class FineRecorder:
             "op", pending.phase, pending.module, name, tensors, pending=pending, overload=overload
         )
 
+    def _use_tensor_hooks(self) -> bool:
+        if self.backward_hooks == "tensor":
+            return True
+        if self.backward_hooks == "module":
+            return False
+        return any(getattr(m, "inplace", False) is True for m in self.names)
+
+    def _hook_output(self, qual: str, out: Any) -> None:
+        """Attribute the backward work that starts at each output of this module to the module.
+
+        A tensor is identified by its autograd node, not by the Python object: an in-place module
+        (`ReLU(inplace=True)`) returns the tensor its input module already returned, but with a new
+        node, so it gets its own hook, while a parent module that returns its child's output (same
+        node) does not: the innermost module that produced a node owns it. One call of a module is
+        one visit however many of its outputs receive a gradient."""
+        outputs = [t for t in _tensors(out) if t.requires_grad]
+        if not outputs:
+            return
+        fired = [False]
+
+        def on_grad(_grad: torch.Tensor, qual: str = qual) -> None:
+            self._bwd_module = qual
+            if not fired[0]:
+                fired[0] = True
+                self._bwd_visits[qual] = self._bwd_visits.get(qual, 0) + 1
+
+        for t in outputs:
+            node = t.grad_fn if t.grad_fn is not None else t
+            if id(node) in self._hooked:
+                continue
+            self._hooked[id(node)] = node  # held until the recording ends, so ids stay unique
+            self._tensor_handles.append(t.register_hook(on_grad))
+
     def _install_hooks(self) -> list[Any]:
         handles: list[Any] = []
+        tensor_mode = self._use_tensor_hooks()
+        if tensor_mode:
+            self.limits.append(
+                "the model has in-place modules, so backward operations are attributed through "
+                "tensor hooks and module-level backward entries are not recorded"
+                if self.backward_hooks == "auto"
+                else "backward operations are attributed through tensor hooks; module-level "
+                "backward entries are not recorded"
+            )
         for mod in self.names:
             qual = self.names[mod]
 
@@ -516,9 +576,11 @@ class FineRecorder:
                 self._entered[qual] = call + 1
                 self._stack.append((qual, call))
 
-            def fwd(m: torch.nn.Module, _a: Any, out: Any) -> None:
+            def fwd(m: torch.nn.Module, _a: Any, out: Any, qual: str = qual) -> None:
                 self._stack.pop()
                 self._module_entry("forward", m, _tensors(out))
+                if tensor_mode:
+                    self._hook_output(qual, out)
 
             def bwd_pre(_m: torch.nn.Module, _g: Any, qual: str = qual) -> None:
                 self._bwd_module = qual
@@ -529,8 +591,9 @@ class FineRecorder:
 
             handles.append(mod.register_forward_pre_hook(fwd_pre))
             handles.append(mod.register_forward_hook(fwd))
-            handles.append(mod.register_full_backward_pre_hook(bwd_pre))
-            handles.append(mod.register_full_backward_hook(bwd))
+            if not tensor_mode:
+                handles.append(mod.register_full_backward_pre_hook(bwd_pre))
+                handles.append(mod.register_full_backward_hook(bwd))
         if self.optimizer is not None:
             def opt_pre(*_: object) -> None:
                 self._in_optimizer = True
@@ -545,6 +608,9 @@ class FineRecorder:
     @contextmanager
     def record(self) -> Iterator[None]:
         self._reset()
+        self.limits = []
+        self._tensor_handles = []
+        self._hooked = {}
         use_ops = dispatch.available()
         self.fallback_reason = None if use_ops else dispatch.unavailable_reason()
         handles = self._install_hooks()
@@ -555,10 +621,15 @@ class FineRecorder:
         finally:
             for h in handles:
                 h.remove()
+            for h in self._tensor_handles:
+                h.remove()
+            self._tensor_handles = []
+            self._hooked = {}
 
     def log(self, step: int) -> FineLog:
         return FineLog(
-            step=step, entries=self.entries, fallback_reason=self.fallback_reason, stack=self.stack
+            step=step, entries=self.entries, fallback_reason=self.fallback_reason, stack=self.stack,
+            limits=list(self.limits),
         )
 
 

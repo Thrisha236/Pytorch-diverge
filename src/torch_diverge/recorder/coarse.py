@@ -6,17 +6,21 @@ states and the batch), which is exactly what the replayer needs to re-execute st
 
 from __future__ import annotations
 
+import os
 import random
 import time
+import warnings
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
 
+from torch_diverge.capabilities import check_capabilities, unsupported
 from torch_diverge.checkpoint import CHECKPOINT_FORMAT
+from torch_diverge.context import StepContext
 from torch_diverge.env import capture_env
 from torch_diverge.fingerprint import (
     HASH_VERSION,
@@ -24,6 +28,8 @@ from torch_diverge.fingerprint import (
     hash_nested,
     unhashable_marker,
 )
+from torch_diverge.fixes import ENV_FIX, startup_applied
+from torch_diverge.recorder import dispatch
 from torch_diverge.state import (
     StateRegistry,
     add_loader_generator,
@@ -99,7 +105,18 @@ class CoarseRecorder:
         state: Mapping[str, object] | None = None,
         save_batch: bool = True,
         include_grads: bool = False,
+        capture_loss: Literal["auto", "explicit"] = "auto",
     ) -> None:
+        if capture_loss not in ("auto", "explicit"):
+            raise ValueError(f"capture_loss must be 'auto' or 'explicit', not {capture_loss!r}")
+        self.capture_loss = capture_loss
+        capabilities = check_capabilities(model, optimizer)
+        for blocked in unsupported(capabilities):
+            warnings.warn(
+                f"torch-diverge: this run cannot be replayed ({blocked.name}: {blocked.detail}). "
+                "Recording and comparing still work.",
+                stacklevel=3,
+            )
         self.model = model
         self.optimizer = optimizer
         self.registry = registry if registry is not None else default_registry
@@ -115,6 +132,8 @@ class CoarseRecorder:
             {
                 "ckpt_every": self.ckpt_every,
                 "checkpoint_format": CHECKPOINT_FORMAT,
+                "capabilities": [c.model_dump() for c in capabilities],
+                **({"fix_applied": startup_applied()} if os.environ.get(ENV_FIX) else {}),
                 # Runs recorded with a different hash definition are never compared.
                 "fingerprint_version": HASH_VERSION,
                 "fingerprint": fingerprint_format(),
@@ -128,6 +147,8 @@ class CoarseRecorder:
         self._unhashable: dict[str, str] = {}
         self._unhashable_saved = 0
         self._skipped_saved: dict[str, str] = {}
+        self._last_versions: tuple[int | None, ...] | None = None
+        self._outside: list[int] = []  # steps that began after the model was changed outside td.step
         # Grads are usually zeroed inside the step, so grab them just before optimizer.step().
         self._hook: Any = optimizer.register_step_pre_hook(self._on_optimizer_step)
 
@@ -175,10 +196,29 @@ class CoarseRecorder:
         if self._in_step and self._grad_hash is None:
             self._grad_hash = self._hash("grad", self._grads())
 
+    def _versions(self) -> tuple[int | None, ...]:
+        """Version counters of the model's parameters and buffers: cheap, and they move whenever
+        something writes to them through PyTorch (not through `.data` or NumPy views)."""
+        return tuple(
+            dispatch.tensor_version(t) for t in (*self.model.parameters(), *self.model.buffers())
+        )
+
     @contextmanager
-    def step(self, step: int, batch: object = None) -> Iterator[None]:
+    def step(self, step: int, batch: object = None) -> Iterator[StepContext]:
+        if self._in_step:
+            raise RuntimeError(
+                "td.step is not re-entrant: a step is already open. Close it before opening the next."
+            )
         if self.max_steps is not None and self._recorded >= self.max_steps:
             raise SystemExit(0)
+        versions = self._versions()
+        if self._last_versions is not None and versions != self._last_versions:
+            # Something changed the model between the end of the last step and the start of this
+            # one (a manual weight edit, an EMA swap, a forward pass outside td.step). A replay
+            # restores a checkpoint taken inside the step, so it cannot reproduce that.
+            self._outside.append(step)
+            self.store.update_meta({"outside_step_changes": list(self._outside)})
+        ctx = StepContext(enabled=True)
         t0 = time.perf_counter()
         rng = capture_rng_states()
         rng_hash = self._hash("rng", rng)
@@ -186,7 +226,7 @@ class CoarseRecorder:
         if step % self.ckpt_every == 0:
             self._checkpoint(step, rng, batch, batch_hash)
 
-        # The step API has no loss argument, so record the first scalar that backward() runs on.
+        # Without `ctx.record_loss`, fall back to the first scalar that backward() runs on.
         loss: list[float] = []
         orig_backward = torch.Tensor.backward
 
@@ -196,18 +236,23 @@ class CoarseRecorder:
             return orig_backward(t, *args, **kwargs)
 
         self._in_step, self._grad_hash = True, None
-        setattr(torch.Tensor, "backward", backward)  # noqa: B010
+        patch = self.capture_loss == "auto"
+        if patch:
+            setattr(torch.Tensor, "backward", backward)  # noqa: B010
         try:
-            yield
+            yield ctx
         finally:
-            setattr(torch.Tensor, "backward", orig_backward)  # noqa: B010
+            if patch:
+                setattr(torch.Tensor, "backward", orig_backward)  # noqa: B010
             self._in_step = False
+            # Even after an aborted step: what that step changed is not "outside td.step".
+            self._last_versions = self._versions()
         if len(_LOADERS) != self._loaders_written:
             self.store.update_meta({"dataloaders": [info.model_dump() for info in _LOADERS]})
             self._loaders_written = len(_LOADERS)
         record = StepRecord(
             step=step,
-            loss=loss[0] if loss else None,
+            loss=ctx.loss if ctx.explicit else (loss[0] if loss else None),
             batch_hash=batch_hash,
             rng_hash=rng_hash,
             param_hash=self._hash("param", self.model.state_dict()),

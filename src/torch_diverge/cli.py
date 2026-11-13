@@ -18,6 +18,7 @@ from torch_diverge.report import (
     render_html,
     save_diagnosis,
 )
+from torch_diverge.report.redact import redact_text
 from torch_diverge.store import MissingRecordingError, RunStore
 from torch_diverge.verify import diagnose, record_run
 
@@ -178,6 +179,10 @@ def replay(
             "--script", help="The training script to replay (required unless a command is given)."
         ),
     ] = None,
+    timeout: Annotated[
+        float | None,
+        typer.Option("--timeout", help="Stop a replay process that runs longer than this (seconds)."),
+    ] = None,
     trust_checkpoints: Annotated[
         bool,
         typer.Option(
@@ -219,7 +224,9 @@ def replay(
         )
         raise typer.Exit(code=2)
     try:
-        result = replay_step(run_dir, step, cmd, trust_checkpoints=trust_checkpoints or None)
+        result = replay_step(
+            run_dir, step, cmd, timeout=timeout, trust_checkpoints=trust_checkpoints or None
+        )
     except ReplayError as exc:
         console.print(f"Replay failed: {exc}", markup=False, style="red")
         raise typer.Exit(code=2) from exc
@@ -245,6 +252,10 @@ def _where(d: Divergence) -> str:
 
 def _print_replay(console: Console, r: ReplayResult) -> None:
     console.print(f"Replayed step {r.step} twice from the checkpoint at step {r.restore_step}.")
+    for note in r.capability_notes:
+        console.print(f"Note: {note}", soft_wrap=True, markup=False, style="yellow")
+    for note in r.restoration_notes:
+        console.print(note, soft_wrap=True, markup=False)
     if r.fallback_reason:
         console.print(f"[yellow]Module-level results only: {r.fallback_reason}[/yellow]")
     if r.unhashable_outputs:
@@ -270,7 +281,7 @@ def _print_replay(console: Console, r: ReplayResult) -> None:
         return
     if r.causal and r.causal.outcome != "NOT_COMPARABLE":
         for line in format_chain(r.causal):
-            console.print(line, soft_wrap=True, markup=False, highlight=False)
+            console.print(redact_text(line), soft_wrap=True, markup=False, highlight=False)
     if r.first_divergent_op:
         console.print(f"[red]First divergent op:[/red] {_where(r.first_divergent_op)}")
     if r.first_divergent_module:

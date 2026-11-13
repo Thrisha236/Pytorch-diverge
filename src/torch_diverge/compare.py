@@ -137,6 +137,21 @@ def _unhashable_warnings(label: str, steps: list[StepRecord]) -> list[str]:
     return out
 
 
+def _outside_changes(label: str, store: RunStore) -> list[str]:
+    try:
+        steps = store.read_meta().get("outside_step_changes", [])
+    except FileNotFoundError:
+        return []
+    if not steps:
+        return []
+    return [(
+        f"run {label} changed model state outside td.step before step(s) {list(steps)}. "
+        "Operations outside td.step are not traced, so a divergence caused there cannot be "
+        "localised by replay (a common cause: optimizer.step() called after the `with td.step` "
+        "block)"
+    )]
+
+
 def _no_overlap_reason(set_a: set[int], set_b: set[int]) -> str:
     if not set_a and not set_b:
         return "neither run recorded any steps"
@@ -163,7 +178,10 @@ def compare_runs(run_a: str | Path, run_b: str | Path) -> CompareResult:
         length_mismatch=(len(steps_a), len(steps_b)) if len(steps_a) != len(steps_b) else None,
         steps_only_in_a=len(set_a - set_b),
         steps_only_in_b=len(set_b - set_a),
-        warnings=_unhashable_warnings("A", steps_a) + _unhashable_warnings("B", steps_b),
+        warnings=(
+            _unhashable_warnings("A", steps_a) + _unhashable_warnings("B", steps_b)
+            + _outside_changes("A", sa) + _outside_changes("B", sb)
+        ),
     )
     version_a, version_b = sa.fingerprint_version(), sb.fingerprint_version()
     if version_a != version_b:

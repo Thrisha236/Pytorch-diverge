@@ -7,6 +7,7 @@ from pathlib import Path
 from jinja2 import Environment, FileSystemLoader
 
 from torch_diverge.compare import StepRow, step_table
+from torch_diverge.report.redact import display_command, redact_text
 from torch_diverge.report.terminal import headline, verdict
 from torch_diverge.store import RunStore
 from torch_diverge.verify import Diagnosis
@@ -35,8 +36,12 @@ def _state(d: Diagnosis) -> str:
     return {True: "ok", False: "bad", None: "warn"}[verified]
 
 
-def render_html(d: Diagnosis) -> str:
+def render_html(d: Diagnosis, redact: bool | None = None) -> str:
+    """The report. Paths, the home directory and script arguments are redacted unless `redact` is
+    False (or TORCH_DIVERGE_NO_REDACT=1); see report/redact.py."""
     return _env.get_template("report.html.j2").render(
         d=d, headline=headline(d), verdict=verdict(d), state=_state(d), rows=_rows(d),
         causal=d.replay.causal if d.replay else None,
+        red=lambda text: redact_text(str(text), redact),
+        command=display_command(d.command, redact) if d.command else "",
     )

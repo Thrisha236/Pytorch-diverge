@@ -24,6 +24,7 @@ from torch_diverge.replay import (
     ENV_REPLAY_RUN,
     NondeterministicOpError,
     ReplayResult,
+    UnsupportedConfigurationError,
     capture_stack,
     replay_step,
 )
@@ -84,6 +85,17 @@ def record_run(
     )
     if proc.returncode != 0:
         raise RuntimeError(f"training command failed (exit {proc.returncode}):\n{proc.stderr[-2000:]}")
+    if fix is not None:
+        try:
+            applied = RunStore(out).read_meta().get("fix_applied")
+        except FileNotFoundError:
+            applied = None
+        if applied is not True:
+            raise RuntimeError(
+                "the candidate fix was not applied in the training process (torch_diverge could "
+                "not be imported at interpreter startup, or the script never called td.auto), so "
+                "a run with it cannot verify it"
+            )
     RunStore(out).update_meta({"command": command})
     return out
 
@@ -190,7 +202,11 @@ def diagnose(
 
     replay = None
     if cmp.needs_replay:
-        replay = replay_step(run_a, cmp.step, command, cwd=cwd)
+        try:
+            replay = replay_step(run_a, cmp.step, command, cwd=cwd)
+        except UnsupportedConfigurationError as exc:
+            # The runs diverge, and that is worth reporting even though the step cannot be traced.
+            return Diagnosis(**ctx.model_dump(), compare=cmp, note=f"{exc}.")
         if not replay.diverged:
             return Diagnosis(
                 **ctx.model_dump(),
