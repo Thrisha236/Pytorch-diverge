@@ -6,7 +6,7 @@ from rich.console import Console
 
 from torch_diverge.causal import format_chain
 from torch_diverge.report.redact import redact_text
-from torch_diverge.verify import Diagnosis
+from torch_diverge.verify import Diagnosis, Verification
 
 
 def _where(d: Diagnosis) -> str:
@@ -19,6 +19,19 @@ def _where(d: Diagnosis) -> str:
     if c.op:
         parts.append(f"operation {c.op}")
     return ", " + ", ".join(parts)
+
+
+def verification_lines(v: Verification) -> list[str]:
+    """What was actually established, one fact per line."""
+    yes = {True: "yes", False: "no", None: "not checked"}
+    lines = [
+        f"cause confirmed by experiment: {v.cause_confirmed.replace('_', ' ')}",
+        f"candidate fix applied in the process: {yes[v.candidate_fix_applied]}",
+    ]
+    if v.replay_match is not None:
+        lines.append(f"two replays of the step agree with the fix: {yes[v.replay_match]}")
+    lines.append(f"two complete runs agree on every field with the fix: {yes[v.full_run_match]}")
+    return lines
 
 
 def verdict(d: Diagnosis) -> str | None:
@@ -92,6 +105,8 @@ def print_diagnosis(console: Console, d: Diagnosis) -> None:
             f"  [{colour}]{verdict(d) or 'Verification'}[/{colour}]: {d.verification.detail}",
             soft_wrap=True,
         )
+        for line in verification_lines(d.verification):
+            console.print(f"    {line}", soft_wrap=True, markup=False)
     if c.stack:
         console.print("  Stack of the divergent op:", soft_wrap=True)
         for frame in c.stack[-8:]:

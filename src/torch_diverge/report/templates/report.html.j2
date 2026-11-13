@@ -151,7 +151,8 @@
     <dt>Verification</dt>
     <dd>{% if verdict %}<span class="pill {{ state }}">{{ verdict }}</span> {% endif %}
         {{ d.verification.detail }}
-        {% if d.verification.method != 'n/a' %}<br><span class="sub">{{ d.verification.method }}</span>{% endif %}</dd>
+        {% if d.verification.method != 'n/a' %}<br><span class="sub">{{ d.verification.method }}</span>{% endif %}
+        {% if verification_lines %}<ul>{% for line in verification_lines %}<li>{{ line }}</li>{% endfor %}</ul>{% endif %}</dd>
     {% endif %}
   </dl>
   {% if d.classification.stack %}<pre>{{ red(d.classification.stack | join('\n')) }}</pre>{% endif %}

@@ -134,7 +134,9 @@ def run(
         record_run(command, run_a, ckpt_every=ckpt_every, max_steps=steps)
         record_run(command, run_b, ckpt_every=ckpt_every, max_steps=steps)
         console.print("Comparing runs ...")
-        diagnosis = diagnose(run_a, run_b, command, verify=not no_verify, max_steps=steps)
+        diagnosis = diagnose(
+            run_a, run_b, command, verify=not no_verify, max_steps=steps, ckpt_every=ckpt_every
+        )
     except (ValueError, RuntimeError, MissingRecordingError) as exc:
         console.print(str(exc), soft_wrap=True, markup=False, style="red")
         raise typer.Exit(code=2) from exc

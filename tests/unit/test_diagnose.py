@@ -11,13 +11,16 @@ from torch_diverge.verify import diagnose, record_run
 SCRIPT = Path(__file__).parents[1] / "fixtures" / "cause_train.py"
 
 # cause arg -> (expected cause, module, op, fix verified?)
+# "Verified" now means two complete runs with the fix agree on every field. The workers and shuffle
+# fixtures only make the batches reproducible (nothing else in the script is seeded), so their fix
+# is correctly reported as not verified; "atomic_raises" is a confirmed cause that no fix repairs.
 CASES = {
-    "workers": (Cause.DATA_WORKERS, None, None, True),
-    "shuffle": (Cause.DATA_SHUFFLE, None, None, True),
+    "workers": (Cause.DATA_WORKERS, None, None, False),
+    "shuffle": (Cause.DATA_SHUFFLE, None, None, False),
     "seeding": (Cause.SEEDING, None, None, True),
     "cudnn": (Cause.CUDNN_ALGO, "blk", "convolution", True),
     "atomic": (Cause.ATOMIC_ACCUM, "blk", "aten::index_add_", True),
-    "atomic_raises": (Cause.ATOMIC_ACCUM, "blk", "aten::index_add_", True),
+    "atomic_raises": (Cause.ATOMIC_ACCUM, "blk", "aten::index_add_", False),
     "cublas": (Cause.CUBLAS, "blk", "aten::addmm", True),
     "unknown": (Cause.UNKNOWN_OP, "blk", "aten::mul", False),
 }
@@ -44,6 +47,14 @@ def test_cause_is_detected_and_verified(name: str, tmp_path: Path) -> None:
         assert d.classification.stack and "cause_train.py" in " ".join(d.classification.stack)
     if name == "atomic_raises":
         assert "deterministic implementation" in d.verification.detail
+        assert d.verification.cause_confirmed == "confirmed" and d.verification.full_run_match is None
+    if name in ("workers", "shuffle"):
+        v = d.verification
+        assert v.cause_confirmed == "confirmed" and v.candidate_fix_applied is True
+        assert v.full_run_match is False and "batch_hash now matches" in v.detail
+    if name == "seeding":
+        v = d.verification
+        assert v.full_run_match is True and v.candidate_fix_applied is True and v.fix_verified is True
 
 
 def test_env_difference_is_reported_only(tmp_path: Path) -> None:

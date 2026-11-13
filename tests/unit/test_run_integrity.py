@@ -232,10 +232,12 @@ def test_data_fix_verification_says_which_field_was_compared(
     monkeypatch.setattr("torch_diverge.verify.record_run", fake_record_run)
     c = _classification(Cause.DATA_SHUFFLE, fix_for(Cause.DATA_SHUFFLE))
     v = verify_fix(c, tmp_path, ["x"])
-    assert v.verified is True  # behaviour unchanged in P0.5
-    assert "batch_hash" in v.method and "only" in v.method
+    # P5: one matching field is no longer enough. The batches match, the parameters still differ.
+    assert v.verified is False and v.fix_verified is False
+    assert v.cause_confirmed == "confirmed" and v.full_run_match is False
+    assert "batch_hash" in v.method
     detail = v.detail.lower()
-    assert "not" in detail and "parameters" in detail and "reproducib" in detail
+    assert "batch_hash now matches" in detail and "param_hash" in detail and "reproducib" in detail
 
 
 def test_atomic_error_wording_does_not_pretend_the_fix_works(
@@ -247,9 +249,12 @@ def test_atomic_error_wording_does_not_pretend_the_fix_works(
     monkeypatch.setattr("torch_diverge.verify.replay_step", boom)
     c = _classification(Cause.ATOMIC_ACCUM, Fix(deterministic_algorithms=True))
     v = verify_fix(c, tmp_path, ["x"])
-    assert v.verified is True  # behaviour unchanged in P0.5 (the P5 result model fixes this)
+    # P5: PyTorch raising confirms the op but is not a repair.
+    assert v.verified is False and v.fix_verified is False
+    assert v.cause_confirmed == "confirmed" and v.candidate_fix_applied is True
+    assert v.full_run_match is None  # never attempted: training raises with the fix
     assert "deterministic implementation" in v.detail
-    assert "does not show" in v.detail and "raise" in v.detail
+    assert "not a repair" in v.detail and "raises" in v.detail
 
 
 def test_replay_match_wording_says_one_step_not_a_full_run(
@@ -259,10 +264,15 @@ def test_replay_match_wording_says_one_step_not_a_full_run(
         "torch_diverge.verify.replay_step",
         lambda *a, **k: ReplayResult(step=0, restore_step=0, diverged=False),
     )
+    monkeypatch.setattr(
+        "torch_diverge.verify.record_run",
+        lambda command, out_dir, *a, **k: _make_run(Path(out_dir), [0, 1, 2]),
+    )
     c = _classification(Cause.CUDNN_ALGO, fix_for(Cause.CUDNN_ALGO))
     v = verify_fix(c, tmp_path, ["x"])
-    assert v.verified is True
-    assert "one step" in v.method and "full run" in v.detail
+    assert v.verified is True and v.replay_match is True and v.full_run_match is True
+    assert "replay the step twice" in v.method and "complete runs" in v.method
+    assert "every recorded field" in v.detail
 
 
 # ---------------------------------------------------------------- follow-ups from the review

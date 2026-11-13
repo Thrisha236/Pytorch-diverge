@@ -8,7 +8,7 @@ from jinja2 import Environment, FileSystemLoader
 
 from torch_diverge.compare import StepRow, step_table
 from torch_diverge.report.redact import display_command, redact_text
-from torch_diverge.report.terminal import headline, verdict
+from torch_diverge.report.terminal import headline, verdict, verification_lines
 from torch_diverge.store import RunStore
 from torch_diverge.verify import Diagnosis
 
@@ -44,4 +44,7 @@ def render_html(d: Diagnosis, redact: bool | None = None) -> str:
         causal=d.replay.causal if d.replay else None,
         red=lambda text: redact_text(str(text), redact),
         command=display_command(d.command, redact) if d.command else "",
+        verification_lines=(
+            verification_lines(d.verification) if d.verification and d.verification.method != "n/a" else []
+        ),
     )
