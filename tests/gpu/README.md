@@ -15,6 +15,8 @@ Real-GPU checks for torch-diverge. They need CUDA and are skipped without it
 3. Save the notebook with its outputs next to this file. That is the evidence for P7; do not
    edit the outputs by hand.
 
+The notebook first runs `tests/gpu/record_environment.py`, which writes `environment.json` (GPU model, compute capability, driver, Python, torch, CUDA and cuDNN versions, test configuration). Without CUDA it writes `valid_gpu_evidence: false` and exits 1; such results are not GPU validation. Each `torch-diverge run` also exports a `.tdcapsule`; `gpu_results.zip` holds the capsules and `environment.json`. The notebook is committed without outputs.
+
 Or, on any machine with a CUDA GPU: `pip install -e ".[dev]" && pytest -q -m gpu tests/gpu -s`.
 
 ## Results (first real run)
