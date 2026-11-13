@@ -128,7 +128,10 @@ def test_the_failing_examples_are_not_collected_by_a_normal_run() -> None:
 
 
 def test_the_sdist_ships_an_explicit_list_not_whatever_is_lying_around() -> None:
-    import tomllib
+    try:
+        import tomllib
+    except ImportError:  # Python 3.10: pytest depends on tomli there
+        import tomli as tomllib  # type: ignore[no-redef]
 
     config = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf8"))
     include = config["tool"]["hatch"]["build"]["targets"]["sdist"]["include"]

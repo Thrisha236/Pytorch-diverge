@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from cli_text import plain_output
 from typer.testing import CliRunner
 
 from torch_diverge import replay as replay_module
@@ -224,6 +225,6 @@ def test_capture_stack_validates_like_replay(tmp_path: Path) -> None:
 
 
 def test_the_trust_option_is_explicit_and_there_is_no_yes_shortcut() -> None:
-    res = CliRunner().invoke(app, ["replay", "--help"])
-    assert "--trust-checkpoints" in res.output and "--script" in res.output
-    assert "--yes" not in res.output
+    text = plain_output("replay", "--help")
+    assert "--trust-checkpoints" in text and "--script" in text
+    assert "--yes" not in text

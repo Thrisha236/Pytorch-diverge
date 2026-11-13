@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 import torch
+from cli_text import plain_output
 from test_run_integrity import _make_run
 from typer.testing import CliRunner
 
@@ -396,10 +397,9 @@ def test_the_cli_reports_an_invalid_capsule_with_exit_code_2(tmp_path: Path, cap
 
 
 def test_the_existing_commands_are_unchanged() -> None:
-    res = CliRunner().invoke(app, ["--help"])
     for command in ("run", "compare", "replay", "report", "capsule"):
-        assert command in res.output
-    assert "--capsule" in CliRunner().invoke(app, ["run", "--help"]).output
+        assert command in plain_output("--help")
+    assert "--capsule" in plain_output("run", "--help")
 
 
 def test_the_hash_of_a_file_is_the_one_in_the_manifest(capsule: Path) -> None:

@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from cli_text import plain_output
 from typer.testing import CliRunner
 
 from torch_diverge import replay as replay_module
@@ -120,7 +121,7 @@ def test_the_cli_exposes_a_timeout_and_reports_failures_with_exit_2(
     res = CliRunner().invoke(app, ["replay", str(_run(tmp_path)), "--step", "0", "--script", str(script),
                                    "--timeout", "30"])
     assert res.exit_code == 2 and "Replay failed" in res.output and "exit 3" in res.output
-    assert "--timeout" in CliRunner().invoke(app, ["replay", "--help"]).output
+    assert "--timeout" in plain_output("replay", "--help")
 
 
 def test_no_checkpoint_before_the_step_is_a_clear_error(tmp_path: Path) -> None:
