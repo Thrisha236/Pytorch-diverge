@@ -289,8 +289,17 @@ def run_hypothesis(
         )
     else:
         h.detail = (
-            (f"{field} now matches, but " if field else "The step now replays identically, but ")
-            + f"{why}: the fix removed this cause but the runs are not yet reproducible."
+            (
+                f"{field} now matches, but " if field
+                else "The step now replays identically, but " if h.replay_result == "matches"
+                else "No replay of the step was run, and "
+            )
+            + f"{why}: "
+            + (
+                "the fix removed this cause but the runs are not yet reproducible."
+                if field or h.replay_result == "matches"
+                else "the fix did not make the runs reproducible."
+            )
         )
     return h
 

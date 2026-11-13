@@ -490,3 +490,14 @@ def test_html_escapes_the_new_text() -> None:
     )
     html = render_html(_diagnosis(v))
     assert "<script>alert(1)</script>" not in html and "&lt;script&gt;" in html
+
+
+def test_a_hypothesis_that_never_ran_a_replay_does_not_claim_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_runs(monkeypatch, param_hash="other")
+    (record,) = verify_hypotheses(tmp_path, ["x"], {"only": Fix(seed_everything=True)})
+    assert record.replay_result == "not_run" and record.full_run_result == "diverged"
+    assert "replays identically" not in record.detail
+    assert "param_hash" in record.detail
+    assert "removed this cause" not in record.detail
