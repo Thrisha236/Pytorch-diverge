@@ -53,6 +53,17 @@ for step, batch in enumerate(loader):
         optimizer.step(); optimizer.zero_grad()
 ```
 
+Optionally report the loss explicitly instead of letting the tool find it:
+
+```python
+with td.step(step, batch=batch) as ctx:
+    loss = model(batch).loss
+    ctx.record_loss(loss)                           # exact, no patching of Tensor.backward
+```
+
+(`td.auto(..., capture_loss="explicit")` turns the automatic detection off entirely;
+`td.close()` stops recording and removes the recorder's hooks.)
+
 Then run the script twice and diagnose, in one command (arguments for your script go after `--`):
 
 ```bash
@@ -67,7 +78,7 @@ be compared (for example a run recorded nothing because the script never called 
 |---|---|
 | `torch-diverge run SCRIPT [--steps N] [--ckpt-every K] [--out DIR] -- ARGS` | record twice, compare, replay, classify, verify, report |
 | `torch-diverge compare runs/A runs/B` | compare two recorded runs (coarse level) |
-| `torch-diverge replay runs/ --step 7 --script train.py -- ARGS` | replay one step twice and find the first divergent op; you supply the script, the command stored in a run directory is never executed |
+| `torch-diverge replay runs/ --step 7 --script train.py [--timeout S] -- ARGS` | replay one step twice and find the first divergent op; you supply the script, the command stored in a run directory is never executed; refuses configurations that cannot be replayed |
 | `torch-diverge report runs/ [--html FILE]` | show the saved diagnosis and write the HTML report |
 
 ### In pytest
@@ -122,6 +133,17 @@ traced operations and names only the first operation whose output differs. Desig
 [docs/architecture.md](docs/architecture.md).
 
 ## Limitations
+
+- **Reports hide script arguments and your home directory by default** (HTML and terminal);
+  `diagnosis.json` does not, so review it before sharing. `TORCH_DIVERGE_NO_REDACT=1` turns the
+  redaction off. What the replay's restored-state check covers (model parameters and buffers only)
+  is stated in its output.
+- **Replay ends the process right after the step.** The script's `finally` blocks and `atexit`
+  handlers do not run during a replay (they could overwrite files of the original run). A model
+  with in-place activations is traced through tensor hooks and has no module-level backward
+  entries. `torch.compile`d models and DataParallel/DDP/FSDP wrappers are refused; CUDA is
+  untested. Model changes made outside `td.step` (a manual weight edit, an EMA swap) are listed
+  and warned about, because a replay cannot reproduce them.
 
 - **Causal analysis** needs the operation trace (`TorchDispatchMode`, private API). It compares
   tensor arguments and supported non-tensor arguments (dimensions, flags, scalars, dtypes); an

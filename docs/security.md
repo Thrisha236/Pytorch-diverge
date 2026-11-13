@@ -51,8 +51,15 @@ steps can be abused if a run directory comes from someone else, so the rules are
 - **A malicious run directory read by `compare` or `report`.** These read JSON only and render
   HTML with escaping on, but they have not been fuzzed. Do not open an HTML report of an
   untrusted run in an environment you cannot afford to lose.
-- **Reports contain paths and script arguments** from the recording (audit H-07, not yet fixed).
-  Check a report before you share it.
-- `sitecustomize` injection used to apply fixes shadows an existing `sitecustomize` (audit M-02,
-  not yet fixed).
+- **`diagnosis.json` is not redacted (audit H-07, partly resolved).** It is the working record of
+  a run and holds the full command, absolute paths and every script argument. The HTML report and
+  the terminal output are redacted by default: the command is shown as the interpreter and script
+  names plus a count of hidden arguments, and the working and home directories are replaced by
+  `.` and `~` in paths and stack frames. Set `TORCH_DIVERGE_NO_REDACT=1` to turn that off. Review
+  `diagnosis.json` before you share it; a shareable export is planned (the capsule), not built.
+- **Fix verification and `sitecustomize` (audit M-02, resolved).** The startup hook that applies a
+  candidate fix now also runs any `sitecustomize` it shadows (conda, Colab, coverage), reporting
+  its failure instead of hiding it, and a fix that did not actually apply in the child process
+  (the hook could not import torch_diverge) is detected and refuses to "verify" anything. Child
+  processes still inherit the `TORCH_DIVERGE_*` variables (audit M-03, open).
 - Nothing was reviewed for Windows-specific path tricks beyond what the tests above cover.

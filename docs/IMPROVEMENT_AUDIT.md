@@ -655,6 +655,49 @@ Ledger of the independent reviews (three read-only agents) against the final cod
 | ARCH-6 private API outside `dispatch.py`; `causal.py` imports `recorder.fine` | `_version` moved to `dispatch.py`. The import is **kept**: the data classes depend on `fingerprint.py`, which imports torch anyway (documented) |
 | ARCH-7 wording and markup | Fixed |
 
+### P4 Replay and instrumentation reliability (done 2026-11-13, uncommitted)
+
+Design: `docs/architecture.md` section 6a.
+
+| Finding | What changed | Evidence |
+|---|---|---|
+| H-11 | `ctx.record_loss(loss)` records the loss explicitly; `capture_loss="explicit"` removes the `Tensor.backward` patch; `record_loss` is a no-op (no GPU sync) when nothing records | `tests/unit/test_p4_step_context.py` |
+| H-03 | In-place modules no longer break the fine recorder: backward operations are attributed through tensor hooks, and the missing module-level backward entries are stated | `tests/unit/test_p4_inplace.py` (incl. a ResNet-style block and a noisy kernel found in an in-place model) |
+| M-11 | A replay process ends with `os._exit(0)` after writing the step log, so user `finally`/`atexit` code cannot overwrite files | `tests/unit/test_p4_cleanup.py` (real subprocess with a marker file) |
+| M-09 / capability check | `capabilities.py`: refuse `torch.compile`, parallel wrappers, meta parameters and unknown devices before starting a replay; carry limited/untested ones into the result | `tests/unit/test_p4_capabilities.py` |
+| Outside-step changes | Version counters compared between steps; `meta.json["outside_step_changes"]` and a `compare` warning | `tests/unit/test_p4_outside_changes.py` |
+| Failed replays | Timeout, start failure, never-reached-step, in-place conflict, OOM and import errors are explained; `replay --timeout` | `tests/unit/test_p4_failures.py` |
+| Hook cleanup | Exceptions, `KeyboardInterrupt` and `SystemExit` leave no patch, hook or dispatch mode behind; nested steps refused; `td.close()` | `tests/unit/test_p4_cleanup.py`, `test_p4_step_context.py` |
+
+Independent reviews of P4 (read-only agents: PyTorch semantics, QA) and what happened to each
+confirmed finding:
+
+| Finding | Status |
+|---|---|
+| Tensor-hook mode never gave an in-place module its own backward (first hook won on the shared tensor object) | Fixed: hooks are keyed by autograd node; tests for `Sequential`, a ResNet block and the module owning `threshold_backward` |
+| In-place ops written inside `forward()` crash and were reported as supported; the hint was wrong | Fixed: the replay is repeated once with tensor hooks (`TORCH_DIVERGE_BACKWARD_HOOKS`), the hint is accurate, the limit of the static check is stated; test with a real replay |
+| Multi-output modules: only the first output hooked | Fixed (all outputs, one visit per call); test |
+| `_td_hooked` attribute left on user tensors and parameters, lost attribution on re-recording | Fixed (no attribute; per-recording node table); tests |
+| `td.close()` unused; the pytest plugin leaked an optimizer hook per run | Fixed; test, including after `KeyboardInterrupt` |
+| A capability refusal discarded the whole diagnosis | Fixed: the comparison is reported with a note; warning at record time; CLI test |
+| In-place `model.compile()` not detected | Fixed; test. Not fixed: `torch.jit.script`, a compiled `forward` attribute, parallel wrappers recognised by class name only (a user class with the same name is refused, a subclass with another name passes) |
+| Outside-step warning text over-warned; an aborted, caught step was flagged; detection gaps | Text rewritten, aborted step no longer flagged; gaps documented |
+| `record_loss` rejected NumPy scalars / arrays, confusing complex error | Fixed; tests |
+| Weak tests (vacuous hook assertions, loose exit code, unrelated scaler test) | Tightened or replaced |
+| `--timeout` only on `replay`; timeout text does not say which process | Not fixed (documented) |
+| Missing tests: replay killed by KeyboardInterrupt, a hung replay killed by `--timeout`, `_finish_process` flush, old JSON loading, optimizer-state/lr/`.data` outside changes | Not added; listed as open |
+
+#### P4 final reliability review
+
+| Item | Outcome |
+|---|---|
+| `os._exit(0)` after recording | The step log and the replay result are written atomically (temporary file, flush, fsync, rename); a test reads the log from inside the exit hook and a real replay leaves only complete files |
+| Capability detection | `torch.jit.script`/`trace`, compiled `forward`, wrapper subclasses under other names: unsupported. Unknown wrapper-looking classes: untested. Residual: a wrapper with an unrelated name and no tell-tale attribute |
+| Hung replay / KeyboardInterrupt | Real subprocess tests: a hung replay is stopped by `--timeout` and the process is gone; a script interrupted during the replay is reported as interrupted; Ctrl-C in the parent propagates and leaves no partial result |
+| State mutated outside `td.step` | The replay says what the pre-step check covers (parameters and buffers only) and says "could not be verified" when it cannot check; unsupported mutation paths are tabulated in `architecture.md` |
+| H-07 (paths, arguments in reports) | Resolved for the HTML report and terminal output (command reduced to names plus a count of hidden arguments; home and working directories replaced; `TORCH_DIVERGE_NO_REDACT=1` to disable). `diagnosis.json` stays unredacted and says so |
+| M-02 (`sitecustomize` shadowing) | Resolved: the shadowed hook is run; a fix that did not apply in the child is detected in both replays and recorded runs and blocks verification |
+
 ## Appendix A: held-out fixture suite (design)
 
 Blind-written fixtures, never read by whoever writes classifier rules. "Real on CPU" means the

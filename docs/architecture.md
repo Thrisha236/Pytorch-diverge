@@ -170,6 +170,99 @@ visited. Random operations on a device other than the CPU are unresolved. A few
 limits of the recorder are also listed in the README. See
 [limitations in the README](../README.md#limitations).
 
+## 6a. Recording and replay reliability (P4)
+
+**The step context and the loss.** `with td.step(i, batch=b) as ctx:` yields a `StepContext`;
+`ctx.record_loss(loss)` stores the loss of the step (a number or a one-element tensor; anything else
+raises `ValueError`; the last call in a step wins; NaN and infinity are kept). Without it the
+recorder falls back to the first scalar `.backward()` runs on, which patches `Tensor.backward` for the
+duration of the step (`capture_loss="auto"`, the default, unchanged behaviour). With
+`td.auto(..., capture_loss="explicit")` nothing is patched and only reported losses are recorded.
+When nothing is recording, `record_loss` does nothing and never touches the loss.
+The plain `with td.step(...):` form works as before.
+
+**Cleanup.** Whatever happens inside a step (an exception, `KeyboardInterrupt`, `SystemExit`), the
+`Tensor.backward` patch is restored, the step is not recorded, the dispatch mode ends, and the fine
+recorder's module, optimizer and tensor hooks are removed. `td.close()` removes the coarse recorder's
+optimizer hook and forgets the recorder; a second `td.auto()` does the same for the first. Opening a
+step inside a step raises `RuntimeError` and leaves nothing behind.
+
+**In-place activations.** Full module backward hooks wrap a module's output in a view, so a later
+in-place op such as `ReLU(inplace=True)` raises. For models that contain in-place modules the fine
+recorder (`backward_hooks="auto"`) hooks the outputs of each module instead and attributes
+backward operations from there. A tensor is identified by its autograd node, not by the Python
+object: an in-place module returns the tensor its input module already returned but with a new
+node, so it gets its own hook, while a parent that returns its child's output (same node) does not;
+the innermost module that produced a node owns it. One call of a module is one backward visit
+however many of its outputs receive a gradient. The price is stated in the replay result and the
+report: module-level *backward* entries are not recorded for such models. `backward_hooks="module"`
+forces the old mode (it fails on in-place modules), `"tensor"` forces the new one, and the
+`TORCH_DIVERGE_BACKWARD_HOOKS` environment variable sets it for a replay.
+
+In-place operations written inside `forward()` (`x += y`, `F.relu(x, inplace=True)`) cannot be
+found in advance. A replay that fails on one (the module-backward-hook error) is repeated once
+with tensor hooks automatically and says so in its notes; recording is unaffected.
+
+**A refusal keeps the comparison.** When `replay` cannot run because the configuration is
+unsupported, `torch-diverge run` still writes the report with the comparison result and a note
+saying why the step could not be traced (exit 1: the runs diverge). Recording such a model also
+emits a warning at `td.auto` time.
+
+**Capabilities.** At record time `capabilities.check_capabilities` stores in `meta.json` what the
+configuration supports: operation tracing, in-place activations, a `torch.compile`d model, a
+DataParallel/DistributedDataParallel/FSDP wrapper, the device (CPU supported, CUDA *untested*),
+and meta/sparse/quantized parameters. `replay` reads them before starting any process: an
+`unsupported` one refuses with the reason; `limited` and `untested` ones are carried into the result
+(`capability_notes`) and printed. Runs recorded before this existed are not blocked.
+Detection is conservative: `torch.jit.script`/`trace` models (also as a submodule), a compiled
+`forward` method, and real wrapper classes under any subclass name (DataParallel, DDP, FSDP1/2)
+are `unsupported`; a class whose name suggests a wrapper that torch-diverge has never seen
+(`...Wrapper`, `...Engine`, `...Parallel`, `...Sharded`, `...Offload`) is `untested`, not
+`supported`. Detection is by class and attribute, so a wrapper with an unrelated name and no
+tell-tale attribute is still treated as a plain module.
+
+**What a restored state proves.** Before it runs the step, a replay compares the model state it
+reached with the state the recording had after the previous step. The result says exactly what
+that covers (`restoration_notes`): *model parameters and buffers matched*; optimizer state,
+random-number state and registered state are restored from the checkpoint but not compared. When
+there is no recorded previous state, or it could not be fingerprinted, the result says the
+restoration **could not be verified** rather than implying it was. A mismatch adds no reassurance
+and sets `pre_step_state`. Changes recorded as made outside `td.step` between the checkpoint and the
+replayed step are listed.
+
+**Outside-step mutation paths, and what is and is not seen.**
+
+| Path | Seen? |
+|---|---|
+| In-place or optimizer updates of parameters and buffers through PyTorch (version counter) | yes |
+| A forward pass outside `td.step` that updates BatchNorm statistics | yes |
+| `param.data.mul_()`, `param.data = ...`, writes through a NumPy view | no |
+| Optimizer state, learning rate, scheduler, GradScaler, RNG, data order changed outside the step | no (RNG and registered state are compared per step by the recorder, but not attributed to "outside") |
+| Anything before step 0 | no |
+
+**Replay output.** The step log and the replay result are written to a temporary file, flushed,
+fsynced and renamed into place, so a reader or the `os._exit(0)` that follows never sees a partial
+file.
+
+**State changed outside `td.step`.** A replay restores a checkpoint taken inside the step, so it
+cannot reproduce what happened between steps. The recorder compares the version counters of the
+parameters and buffers at the end of one step with those at the start of the next; steps that
+began after a change are listed in `meta.json["outside_step_changes"]`, and `compare` warns that
+operations outside `td.step` are not traced, so a divergence caused there cannot be localised by
+replay. The most common cause is `optimizer.step()` called after the `with td.step` block, which
+flags every step. (A replay of the flagged step itself is not unfaithful: its checkpoint is taken
+at the start of the step and already contains the change.) Only parameters and buffers are
+checked: optimizer state, learning rates, RNG and data changes outside the step, `.data` and NumPy
+writes, and anything before step 0 are not. A step that raised and was caught by the loop is not
+reported as an outside change.
+
+**Replay processes.** A replay ends with `os._exit(0)` right after it has written the step's log
+(stdout and stderr flushed first), so the script's own `finally` blocks, `atexit` handlers and final
+checkpoint saves cannot run and overwrite files from the original run (audit M-11). Failures are
+reported in terms of what to do: a timeout (`--timeout`), a command that cannot start, a script that
+never reached the step (how to call `td.auto` and `td.step`), an in-place/backward-hook conflict,
+out of memory, and an import error each get a sentence, with the original error text kept below it.
+
 ## 6. Measured tracing cost (CPU, this repository's `bench_trace` harness)
 
 One training step (forward, backward, SGD with momentum) traced by `FineRecorder`, medians of 15
