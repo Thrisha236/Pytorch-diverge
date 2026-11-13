@@ -198,6 +198,15 @@ replace it: it finds *which step* of a long run to look at, makes that step repr
 first operation that differs, names the cause and tests a fix. When you want a closer look at that
 operation, wrap the replayed step in DebugMode. See [docs/debugmode.md](docs/debugmode.md).
 
+## CI reproducibility gate
+
+Mark tests with `@pytest.mark.reproducible`, run `pytest -m reproducible --td-report-dir td-reports` in
+GitHub Actions, and a build fails when training stops being bitwise reproducible. A genuine
+divergence exits 1; an infrastructure error (the test raised, nothing was recorded) exits 70. JSON and
+HTML reports are uploaded as artifacts: fingerprints only, never data or weights. CPU only; no GPU CI
+is claimed. Working workflow, passing and controlled failing examples, and an adoption guide:
+[docs/ci.md](docs/ci.md).
+
 ## Supported capabilities
 
 | Capability | Status |

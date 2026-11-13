@@ -786,3 +786,13 @@ Independent review of P5 (read-only agent) and what happened to each confirmed f
 | End-to-end demo | `examples/demo/` and `docs/demo.md`: two scenarios, reports, a capsule and a side-by-side fix test. A CPU simulation, not GPU evidence. | Real output in `docs/demo.md` |
 
 Still no GPU run of this tree: the only GPU results are the earlier Colab run described in `tests/gpu/README.md`.
+
+### CI reproducibility gate and H-07 / M-02 review (2026-11-13)
+
+| Item | What changed | Evidence |
+|---|---|---|
+| CI gate | `--td-report-dir`: per-test `diagnosis.json` and `report.html`, `summary.json`, step summary; exit 1 for divergence, 70 for infrastructure errors without a divergence; nothing changes without the option | `tests/unit/test_ci_gate.py` |
+| Workflow and examples | `.github/workflows/reproducibility.yml`, `examples/ci/`, `docs/ci.md`; CPU only | `tests/unit/test_ci_workflow.py` |
+| H-07 (found in this review) | Free-text fields (verification detail, evidence, suggested fix, warnings) were not redacted in the HTML report or the terminal output. Now every text field of the report model is redacted | `tests/unit/test_p4_final.py` (two new tests, failing before) |
+| H-07 (remaining) | `diagnosis.json` of a `run` stays unredacted by design; secrets echoed inside other text are not recognised | `docs/security.md` |
+| M-02 (remaining) | `-S` / `-I` / `PYTHONNOUSERSITE` children skip the hook: detected, verification blocked | `docs/security.md` |

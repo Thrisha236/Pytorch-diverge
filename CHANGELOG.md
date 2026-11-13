@@ -17,8 +17,11 @@ All notable changes. The project is alpha; nothing here has been published to Py
   differences, confidence, outcomes.
 - GPU notebook records the environment (`tests/gpu/record_environment.py`) and exports capsules.
 - End-to-end demo in `examples/demo/` (`docs/demo.md`) and `docs/debugmode.md`.
+- CI reproducibility gate for the pytest plugin: `--td-report-dir`, reports, exit codes 1 (divergence)
+  and 70 (infrastructure error), a GitHub Actions workflow and examples (`docs/ci.md`).
 
 ### Changed
+- HTML and terminal reports now redact the working and home directories in every text field.
 - "Fix verified" now requires that the fix was applied, the cause was supported, the step replays
   identically, and two complete runs agree on every recorded field. Previously one hash field or a
   single replay was enough, and PyTorch refusing a non-deterministic op counted as a repair.

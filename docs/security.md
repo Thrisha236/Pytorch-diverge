@@ -51,15 +51,24 @@ steps can be abused if a run directory comes from someone else, so the rules are
 - **A malicious run directory read by `compare` or `report`.** These read JSON only and render
   HTML with escaping on, but they have not been fuzzed. Do not open an HTML report of an
   untrusted run in an environment you cannot afford to lose.
-- **`diagnosis.json` is not redacted (audit H-07, partly resolved).** It is the working record of
-  a run and holds the full command, absolute paths and every script argument. The HTML report and
-  the terminal output are redacted by default: the command is shown as the interpreter and script
-  names plus a count of hidden arguments, and the working and home directories are replaced by
-  `.` and `~` in paths and stack frames. Set `TORCH_DIVERGE_NO_REDACT=1` to turn that off. Review
-  `diagnosis.json` before you share it; a shareable export is planned (the capsule), not built.
+- **`diagnosis.json` is not redacted (audit H-07: resolved for shared outputs, one file remains).**
+  The HTML report, the terminal output, the pytest-plugin reports and capsules are redacted by default.
+  The command is shown as the interpreter and script names plus a count of hidden arguments, and the
+  working and home directories are replaced by `.` and `~` in every text field (evidence, details,
+  warnings, notes, stacks), not just in the fields a template remembers to filter. Set
+  `TORCH_DIVERGE_NO_REDACT=1` to turn that off. **Remaining risk:** the `diagnosis.json` written by
+  `torch-diverge run` is the working record and holds the full command, absolute paths and every
+  script argument, because `report`, `replay` and `capsule export` read it. Mitigation: share the HTML
+  report or a capsule instead (`torch-diverge run ... --capsule`), never the runs directory. The
+  redaction replaces only the working and home directories: a secret in a script argument is hidden
+  in reports because arguments are hidden, but a secret that appears inside another text field (for
+  example a token echoed in an exception message) is not recognised.
 - **Fix verification and `sitecustomize` (audit M-02, resolved).** The startup hook that applies a
   candidate fix now also runs any `sitecustomize` it shadows (conda, Colab, coverage), reporting
   its failure instead of hiding it, and a fix that did not actually apply in the child process
-  (the hook could not import torch_diverge) is detected and refuses to "verify" anything. Child
+  (the hook could not import torch_diverge) is detected and refuses to "verify" anything.
+  **Remaining risks:** a user `sitecustomize` runs with the user's privileges, as it always did; a
+  child started with `-S`, `-I` or `PYTHONNOUSERSITE` does not load the hook, which is detected by
+  the fix-applied stamp and blocks verification, but the fix is then simply not tested. Child
   processes still inherit the `TORCH_DIVERGE_*` variables (audit M-03, open).
 - Nothing was reviewed for Windows-specific path tricks beyond what the tests above cover.
