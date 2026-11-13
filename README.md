@@ -106,8 +106,9 @@ the cause (ENV, DATA or SEEDING). For a divergence inside a step it points you t
    its module and pass (forward, backward, optimizer).
 4. **Classify and verify.** Rules map the op and environment to a cause. Where possible an
    empirical test decides: replay with `torch.use_deterministic_algorithms(True)`. A candidate fix
-   is then tested by rerunning with it applied; the "verified" flag is narrower than it sounds (see
-   Limitations).
+   is then tested as a hypothesis in its own processes, and the result is a record, not one flag:
+   was the cause supported, did the fix really run, do two replays of the step agree, and do two
+   complete runs agree on every recorded field. Only all of them make a fix "verified".
 
 | Cause | Detected when | Fix |
 |---|---|---|
@@ -158,13 +159,15 @@ traced operations and names only the first operation whose output differs. Desig
   Geometric `Data` objects, custom classes) are recorded as "unhashable" with a warning, and a
   difference in them is **not detected**. Runs recorded before hash format 3 can neither be compared
   with newer runs nor replayed. Full definition: [docs/fingerprint_semantics.md](docs/fingerprint_semantics.md).
-- **"Fix verified" is narrow.** For DATA_WORKERS, DATA_SHUFFLE and SEEDING it means that one
-  recorded field (batch hash or RNG hash) matches in two reruns; parameters and gradients are not
-  required to match, so the reruns can still differ. For op-level causes it means two replays of
-  one step match, not a full run. For ATOMIC_ACCUM, PyTorch raising its "no deterministic
-  implementation" error also counts as verified today: that confirms the operation, but it does
-  not show the suggested fix works (training would raise). A stricter result model is planned
-  (`docs/IMPROVEMENT_AUDIT.md`, finding C-02).
+- **"Fix verified" means a specific, checkable thing.** The fix must have run in the training
+  process (a fix that silently did not apply is detected and never verifies anything), the cause
+  must be supported by the experiment, the divergent step must replay identically (op-level
+  causes), and two complete recordings with the fix must agree on every recorded field, over the
+  steps and seeds that were run. A single matching field is reported as such and is not enough.
+  PyTorch raising "no deterministic implementation" confirms the operation as the problem but is
+  never a repair. "Verified" still says nothing about other seeds, other hardware or longer runs;
+  the full-run check is one pair of runs. Candidate fixes can also be tested side by side with
+  `verify_hypotheses` (Python API). Details: [docs/architecture.md](docs/architecture.md).
 - **Overhead is real.** Recording hashes model, gradient and optimizer state every step. On a
   small CPU model it was measured at about 2-3x step time (about 5-6x before the hashing was
   parallelised); it has not been measured on GPU or on large models. Checkpointing less often

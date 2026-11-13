@@ -170,6 +170,38 @@ visited. Random operations on a device other than the CPU are unresolved. A few
 limits of the recorder are also listed in the README. See
 [limitations in the README](../README.md#limitations).
 
+## 7. Diagnosis and fix verification (P5)
+
+A candidate fix is a **hypothesis** tested in its own processes. `Verification` (and the
+`Hypothesis` record under `hypotheses`) answers separate questions instead of one flag:
+
+| Field | Question |
+|---|---|
+| `cause_confirmed` | Did the experiment support the cause, beyond the rule that suggested it? (`confirmed`, `not_confirmed`, `unknown`) |
+| `candidate_fix_applied` | Did the fix run in the training process? It is stamped by the startup hook; a child that could not load it is detected and refuses to verify |
+| `replay_match` | Do two replays of the divergent step agree with the fix applied? (op-level causes) |
+| `full_run_match` | Do two complete recordings with the fix agree on every recorded field at every step? |
+| `fix_verified` (= `verified`) | Applied, and cause supported, and the step replays identically where that applies, and the full runs agree |
+
+Order and cost: the cheap checks go first. A replay that still differs, or PyTorch raising "no
+deterministic implementation", stops the test before the two full runs (the record says so). A
+data or seeding fix is tested by the two full runs themselves: the field behind the cause must
+match, and then every field must. The result of a failed or crashed run with the fix is recorded
+(`full_run_result: raised`), not hidden.
+
+Consequences that differ from earlier versions: a data or seeding fix that makes only the batch or
+RNG field match is `not verified` (with the remaining differing field named); an ATOMIC_ACCUM case
+where PyTorch refuses the op is `cause confirmed` but `not verified`. `Verification.verified` is
+kept (it equals `fix_verified`), and older `diagnosis.json` files load with the new fields empty.
+
+**Hypothesis Verification Lab.** `verify_hypotheses(run_a, command, {"name": Fix, ...})` tests
+several candidate fixes independently, each in its own directory and processes, and returns one
+`Hypothesis` per candidate (explanation, evidence, proposed change, whether it was applied, replay
+result, full-run result, verified). Nothing is verified before its own complete-run comparison
+exists, and one candidate failing does not affect the others. It is a Python function, not a CLI
+command. Out of scope: a catalogue of generated hypotheses, repeated trials for probabilistic
+races (a single pair of runs can match by chance), and verification on GPU.
+
 ## 6a. Recording and replay reliability (P4)
 
 **The step context and the loss.** `with td.step(i, batch=b) as ctx:` yields a `StepContext`;

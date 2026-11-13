@@ -12,6 +12,7 @@ they were not run for any phase after the first GPU session recorded in `gpu/REA
 | Operation tracing | `unit/test_fine.py`, `unit/test_dispatch.py`, `unit/test_causal_traced.py` (second half) | Hooks, dispatch mode, input capture before in-place ops, uninitialised memory, writes the version counter misses |
 | Replay and instrumentation reliability | `unit/test_p4_step_context.py`, `unit/test_p4_cleanup.py`, `unit/test_p4_inplace.py`, `unit/test_p4_capabilities.py`, `unit/test_p4_outside_changes.py`, `unit/test_p4_failures.py` | Explicit loss, cleanup after exceptions, in-place activations, capability gating, changes outside `td.step`, failure messages |
 | P4 final review | `unit/test_p4_final.py`, `unit/test_p4_review_fixes.py` | Atomic replay output, conservative capabilities, hung and interrupted replays, restoration wording, report redaction, sitecustomize chaining and fix-applied detection |
+| Fix verification | `unit/test_verification_record.py`, `unit/test_diagnose.py`, parts of `unit/test_run_integrity.py` | The verification record: applied, cause supported, step replay, complete-run agreement; the hypothesis lab |
 | Causal analysis | `unit/test_causal.py`, `unit/test_causal_traced.py`, `unit/test_causal_classify.py`, `unit/test_causal_e2e.py`, `unit/test_causal_arguments.py`, `unit/test_partial_init.py` | See below |
 
 ## Causal-analysis tests

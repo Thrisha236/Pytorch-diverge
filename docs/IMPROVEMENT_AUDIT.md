@@ -698,6 +698,18 @@ confirmed finding:
 | H-07 (paths, arguments in reports) | Resolved for the HTML report and terminal output (command reduced to names plus a count of hidden arguments; home and working directories replaced; `TORCH_DIVERGE_NO_REDACT=1` to disable). `diagnosis.json` stays unredacted and says so |
 | M-02 (`sitecustomize` shadowing) | Resolved: the shadowed hook is run; a fix that did not apply in the child is detected in both replays and recorded runs and blocks verification |
 
+### P5 Diagnosis and fix verification (2026-11-13)
+
+| Finding | What changed | Evidence |
+|---|---|---|
+| C-02 (a) data fixes verified on one field | Verified only if two complete runs with the fix agree on every field; the single matching field is reported as such | `tests/unit/test_verification_record.py`, updated `test_run_integrity.py` |
+| C-02 (b) ATOMIC_ACCUM error counted as verified | `cause_confirmed` but `fix_verified: false`: the fix makes training raise | tests |
+| C-02 (c) op-level fixes verified by one replay | A matching replay now also needs two complete runs that agree | tests |
+| C-02 (d)/(e) probe replays only run A; single probabilistic trial | **Not changed**: the probe still replays run A, and one pair of runs can match by chance; stated in the README and the architecture notes | docs |
+| M-02 / H-10 (fix silently not applied) | The fix-applied stamp is checked in replays and in recorded runs | P4 final tests |
+| Result model | `cause_confirmed`, `candidate_fix_applied`, `replay_match`, `full_run_match`, `fix_verified`, `hypotheses`; `verified` kept as a derived field | tests |
+| Hypothesis lab | `verify_hypotheses`: independent candidates, one record each | tests |
+
 ## Appendix A: held-out fixture suite (design)
 
 Blind-written fixtures, never read by whoever writes classifier rules. "Real on CPU" means the
