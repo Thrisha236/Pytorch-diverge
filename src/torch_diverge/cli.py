@@ -8,6 +8,7 @@ from typing import Annotated
 import typer
 from rich.console import Console
 
+from torch_diverge.capsule import export_capsule, inspect_capsule, validate_capsule
 from torch_diverge.causal import format_chain
 from torch_diverge.compare import CompareResult, compare_runs, exit_code
 from torch_diverge.replay import Divergence, ReplayError, ReplayResult, replay_step
@@ -23,6 +24,8 @@ from torch_diverge.store import MissingRecordingError, RunStore
 from torch_diverge.verify import diagnose, record_run
 
 app = typer.Typer(help="Find where two PyTorch training runs diverge.")
+capsule_app = typer.Typer(help="Export, inspect and validate shareable evidence capsules.")
+app.add_typer(capsule_app, name="capsule")
 
 # Files that mark a directory as a run recorded by torch-diverge (safe to replace).
 _RUN_MARKERS = ("steps.jsonl", "env.json", "meta.json")
@@ -118,6 +121,10 @@ def run(
     ),
     html: Annotated[Path | None, typer.Option("--html", help="HTML report path.")] = None,
     no_verify: Annotated[bool, typer.Option("--no-verify", help="Skip the fix rerun.")] = False,
+    capsule: Annotated[
+        Path | None,
+        typer.Option("--capsule", help="Also write a shareable evidence capsule to this file."),
+    ] = None,
 ) -> None:
     """Run SCRIPT twice, find where the runs diverge, name the cause and verify a fix.
 
@@ -146,6 +153,9 @@ def run(
     html_path.write_text(render_html(diagnosis), encoding="utf8")
     print_diagnosis(console, diagnosis)
     console.print(f"JSON: {out / DIAGNOSIS_FILE}   HTML: {html_path}", soft_wrap=True)
+    if capsule is not None:
+        export_capsule(out, capsule)
+        console.print(f"Capsule: {capsule}", soft_wrap=True, markup=False)
     raise typer.Exit(code=exit_code(diagnosis.compare))
 
 
@@ -288,3 +298,50 @@ def _print_replay(console: Console, r: ReplayResult) -> None:
         console.print(f"[red]First divergent op:[/red] {_where(r.first_divergent_op)}")
     if r.first_divergent_module:
         console.print(f"First divergent module: {_where(r.first_divergent_module)}")
+
+
+@capsule_app.command("export")
+def capsule_export(
+    runs: Annotated[Path, typer.Argument(help="Directory written by `torch-diverge run`.")],
+    out: Annotated[Path, typer.Option("--out", help="Capsule file to write.")] = Path("case.tdcapsule"),
+    no_steps: Annotated[
+        bool, typer.Option("--no-steps", help="Leave out the per-step fingerprint files.")
+    ] = False,
+) -> None:
+    """Write a shareable capsule: the diagnosis and its evidence, without weights, data or commands."""
+    console = Console()
+    try:
+        path = export_capsule(runs, out, include_steps=not no_steps)
+    except (FileNotFoundError, ValueError) as exc:
+        console.print(str(exc), soft_wrap=True, markup=False, style="red")
+        raise typer.Exit(code=2) from exc
+    report = validate_capsule(path)
+    cid = report.manifest.capsule_id if report.manifest else "?"
+    console.print(f"Wrote {path} (capsule_id {cid}); nothing private or executable is inside.",
+                  soft_wrap=True, markup=False)
+
+
+@capsule_app.command("validate")
+def capsule_validate(file: Annotated[Path, typer.Argument(help="Capsule file.")]) -> None:
+    """Check a capsule's structure, schema and hashes. Nothing is extracted or executed."""
+    console = Console()
+    report = validate_capsule(file)
+    for warning in report.warnings:
+        console.print(f"Warning: {warning}", soft_wrap=True, markup=False, style="yellow")
+    if not report.ok:
+        console.print("Capsule is NOT valid:", markup=False, style="red")
+        for problem in report.problems:
+            console.print(f"  - {problem}", soft_wrap=True, markup=False)
+        raise typer.Exit(code=2)
+    console.print(f"Capsule is valid ({len(report.manifest.files if report.manifest else [])} files, "
+                  "every hash matches).", soft_wrap=True, markup=False)
+
+
+@capsule_app.command("inspect")
+def capsule_inspect(file: Annotated[Path, typer.Argument(help="Capsule file.")]) -> None:
+    """Show what a capsule says. Nothing is extracted or executed."""
+    console = Console()
+    text = inspect_capsule(file)
+    console.print(text, soft_wrap=True, markup=False, highlight=False)
+    if text.startswith("Capsule is NOT VALID"):
+        raise typer.Exit(code=2)
