@@ -26,13 +26,18 @@ requires-python = ">=3.10"
 dependencies = ["torch>=2.0", "numpy", "typer", "rich", "pydantic>=2", "jinja2"]
 
 [project.optional-dependencies]
-dev = ["pytest", "ruff", "mypy"]
+dev = ["pytest", "ruff", "mypy", "pyyaml"]
 
 [project.scripts]
 torch-diverge = "torch_diverge.cli:app"
 
 [project.entry-points.pytest11]
 torch_diverge = "torch_diverge.pytest_plugin"
+
+[tool.hatch.build.targets.sdist]
+# An explicit list: the source distribution must not pick up unrelated local files (reviews, runs, notes).
+include = ["/src", "/tests", "/docs", "/examples", "/demo", "/benchmarks", "/scripts", "/.github",
+  "/README.md", "/CHANGELOG.md", "/LICENSE", "/SPEC.md", "/pyproject.toml"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/torch_diverge"]

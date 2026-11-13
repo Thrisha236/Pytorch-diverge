@@ -1,0 +1,77 @@
+name: Reproducibility gate
+
+# A working example of the torch-diverge CI gate. CPU only: this does not test GPU determinism.
+# To adopt it in another repository, see docs/ci.md.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    name: Reproducibility tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install torch-diverge in a clean environment
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          .venv/bin/pip install --quiet . pytest
+      - name: Run the designated reproducibility tests
+        # Exit 0: reproducible. Exit 1: a genuine divergence. Exit 70: infrastructure error.
+        run: .venv/bin/python -m pytest examples/ci -m reproducible --td-report-dir td-reports -p no:cacheprovider
+      - name: Upload diagnostic reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reproducibility-reports
+          path: |
+            td-reports/summary.json
+            td-reports/*/diagnosis.json
+            td-reports/*/report.html
+          if-no-files-found: warn
+
+  gate-self-check:
+    name: Gate catches a controlled failure
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install torch-diverge in a clean environment
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+          .venv/bin/pip install --quiet . pytest
+      - name: The injected regression must fail with exit 1 (a divergence)
+        run: |
+          set +e
+          .venv/bin/python -m pytest examples/ci/regression_demo.py --td-report-dir td-reports-regression -p no:cacheprovider
+          code=$?
+          echo "pytest exit code: $code"
+          test "$code" -eq 1
+      - name: The infrastructure error must fail with exit 70 (not a divergence)
+        run: |
+          set +e
+          .venv/bin/python -m pytest examples/ci/infrastructure_demo.py --td-report-dir td-reports-infra -p no:cacheprovider
+          code=$?
+          echo "pytest exit code: $code"
+          test "$code" -eq 70
+      - name: Upload diagnostic reports of the controlled failure
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reproducibility-reports-controlled-failure
+          path: |
+            td-reports-regression/summary.json
+            td-reports-regression/*/diagnosis.json
+            td-reports-regression/*/report.html
+            td-reports-infra/summary.json
+          if-no-files-found: warn
