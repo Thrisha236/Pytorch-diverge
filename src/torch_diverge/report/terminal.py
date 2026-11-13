@@ -5,7 +5,7 @@ from __future__ import annotations
 from rich.console import Console
 
 from torch_diverge.causal import format_chain
-from torch_diverge.report.redact import redact_text
+from torch_diverge.report.redact import redact_model, redact_text
 from torch_diverge.verify import Diagnosis, Verification
 
 
@@ -66,6 +66,7 @@ def headline(d: Diagnosis) -> str:
 
 
 def print_diagnosis(console: Console, d: Diagnosis) -> None:
+    d = redact_model(d)
     cmp = d.compare
     if cmp.env_diff:
         console.print("[yellow]Environments differ:[/yellow]", soft_wrap=True)

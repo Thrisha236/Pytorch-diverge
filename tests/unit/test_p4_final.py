@@ -388,3 +388,35 @@ def test_a_fix_that_did_not_apply_is_detected_in_a_recorded_run(
     monkeypatch.setattr("torch_diverge.verify.fix_env", lambda fix, base=None: {"TORCH_DIVERGE_FIX": fix.model_dump_json()})
     with pytest.raises(RuntimeError, match="fix was not applied"):
         record_run([sys.executable, str(script)], tmp_path / "bad", Fix())
+
+
+def _leaky_diagnosis() -> Diagnosis:
+    """Free-text fields that can carry a path (a child's error line, evidence, warnings)."""
+    from torch_diverge.verify import Verification
+
+    home = str(Path.home())
+    leak = rf"File {home}\secret_project\data.py, line 3"
+    base = _diagnosis()
+    return base.model_copy(update={
+        "classification": base.classification.model_copy(  # type: ignore[union-attr]
+            update={"evidence": leak, "suggested_fix": leak}
+        ),
+        "verification": Verification(verified=False, method=leak, detail=leak),
+        "compare": base.compare.model_copy(update={"warnings": [leak]}),
+    })
+
+
+def test_free_text_fields_are_redacted_in_the_html_report() -> None:
+    html = render_html(_leaky_diagnosis())
+    assert "secret_project" in html  # the file name stays, the home directory goes
+    assert str(Path.home()) not in html and str(Path.home()).replace("\\", "/") not in html
+
+
+def test_free_text_fields_are_redacted_in_the_terminal_output() -> None:
+    from rich.console import Console
+
+    console = Console(width=300, force_terminal=False)
+    with console.capture() as capture:
+        print_diagnosis(console, _leaky_diagnosis())
+    text = capture.get()
+    assert "secret_project" in text and str(Path.home()) not in text

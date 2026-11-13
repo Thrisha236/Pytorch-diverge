@@ -15,6 +15,11 @@ import os
 import re
 from collections.abc import Sequence
 from pathlib import Path
+from typing import TypeVar
+
+from pydantic import BaseModel
+
+_M = TypeVar("_M", bound=BaseModel)
 
 ENV_NO_REDACT = "TORCH_DIVERGE_NO_REDACT"
 
@@ -43,6 +48,14 @@ def redact_text(text: str, enabled: bool | None = None) -> str:
     for pattern, label in _patterns():
         text = pattern.sub(label, text)
     return text
+
+
+def redact_model(model: _M, enabled: bool | None = None) -> _M:
+    """A copy of a report model with the working and home directories replaced in EVERY text field
+    (evidence, details, warnings, notes, stacks), not only the ones a template remembers to filter."""
+    if enabled is False or (enabled is None and not redaction_enabled()):
+        return model
+    return type(model).model_validate_json(redact_text(model.model_dump_json(), True))
 
 
 def display_command(command: Sequence[str], enabled: bool | None = None) -> str:
