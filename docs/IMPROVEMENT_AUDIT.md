@@ -768,3 +768,21 @@ parametrised tests; exception in the body; xdist.
 | Security reviewer "nothing executed" vs findings | Accepted as [READ]; the points I could cheaply test (`RunStore` mkdir, `compare` crash, weights_only line) were confirmed |
 | QA reviewer item 15 ("README overstates 5-6x") | Valid minor nit (L-12) |
 | Research reviewer: pages read through a summarising fetch tool | Marked "partly verified" in the tools document; the DebugMode facts were re-checked by me by introspection |
+
+Independent review of P5 (read-only agent) and what happened to each confirmed finding:
+
+| Finding | Status |
+|---|---|
+| `verify_hypotheses` reused stale `verify/` directories from an earlier call | Fixed: each candidate gets a fresh `verify/lab-<name>` directory; test |
+| `ckpt_every` was not forwarded to the verification runs | Fixed; test |
+| Exceptions in the full-run comparison escaped the verification record | Fixed: reported as "not checked" with the reason; test |
+
+### Final integration sprint (2026-11-13)
+
+| Item | What changed | Evidence |
+|---|---|---|
+| Reproducibility Capsule | `capsule.py`, `torch-diverge capsule export|validate|inspect`, `run --capsule`. A zip with a whitelisted member set, a SHA-256 manifest and a deterministic id. It is never extracted and nothing in it is executed. Datasets, model weights, tensor values and commands are excluded. Hostile archives (traversal, absolute names, symlinks, zip bombs, duplicates, oversize) are refused. | `tests/unit/test_capsule.py` (54 tests, including schema-version compatibility) |
+| GPU notebook | Records GPU model, Python, torch, CUDA and cuDNN versions and the test configuration through `tests/gpu/record_environment.py`; exports capsules; carries no outputs. A CPU machine writes `valid_gpu_evidence: false`. | `tests/unit/test_gpu_environment.py` |
+| End-to-end demo | `examples/demo/` and `docs/demo.md`: two scenarios, reports, a capsule and a side-by-side fix test. A CPU simulation, not GPU evidence. | Real output in `docs/demo.md` |
+
+Still no GPU run of this tree: the only GPU results are the earlier Colab run described in `tests/gpu/README.md`.

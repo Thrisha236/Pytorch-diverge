@@ -26,6 +26,41 @@ For a diagnosed and verified fix on a real GPU, see [tests/gpu/README.md](tests/
 
 Status: alpha, not yet on PyPI. See [Results](#results) for what has and has not been measured.
 
+**Try it in two minutes, on a CPU:** `python examples/demo/run_demo.py` runs a seeding bug and a
+non-deterministic-kernel bug end to end and shows every output. See [docs/demo.md](docs/demo.md).
+
+## Architecture
+
+```text
+ your training script  (td.auto + td.step)
+        |
+        |  torch-diverge run: the script is started twice, as run A and run B
+        v
+ +------------------+  hashes + checkpoint every step   +-----------------------+
+ |  coarse recorder | --------------------------------> |  run directories A, B |
+ +------------------+                                   +-----------+-----------+
+                                                                    |
+                                   compare: first differing step <--+
+                                                  |
+                      ENV / DATA / SEEDING are decided from the records
+                                                  | inside the step
+                                                  v
+                       replay the step twice from run A's checkpoint
+                       (a subprocess of YOUR script, with an operation trace)
+                                                  |
+                          causal analysis: last matching op, first candidate
+                          introducer, propagated ops, confidence
+                                                  |
+                       classify (rules + experiments) -> candidate fix
+                                                  |
+                       verify: fix applied? cause confirmed? step replays?
+                       two complete runs identical on every field?
+                                                  |
+                    diagnosis.json  +  report.html  +  (optional) .tdcapsule
+```
+
+Module map and data formats: [docs/architecture.md](docs/architecture.md).
+
 ## Install
 
 Until the first release, install from a checkout:
@@ -34,7 +69,14 @@ Until the first release, install from a checkout:
 pip install -e ".[dev]"
 ```
 
-Requires Python 3.10+ and PyTorch 2.x.
+Requires Python 3.10+ and PyTorch 2.x. A CPU install of PyTorch is enough for everything except the
+GPU suite. The command line is available as `torch-diverge` and as `python -m torch_diverge`.
+
+```bash
+python -m venv .venv
+.venv/bin/pip install -e .            # on Windows: .venv\Scripts\pip install -e .
+.venv/bin/torch-diverge --help
+```
 
 ## Use it
 
@@ -81,6 +123,34 @@ be compared (for example a run recorded nothing because the script never called 
 | `torch-diverge replay runs/ --step 7 --script train.py [--timeout S] -- ARGS` | replay one step twice and find the first divergent op; you supply the script, the command stored in a run directory is never executed; refuses configurations that cannot be replayed |
 | `torch-diverge report runs/ [--html FILE]` | show the saved diagnosis and write the HTML report |
 
+Python API for the stages of a diagnosis (the CLI is built on these):
+
+```python
+from pathlib import Path
+from torch_diverge.fixes import Fix
+from torch_diverge.verify import verify_hypotheses
+
+# Test several candidate fixes side by side, each in its own processes and directory:
+records = verify_hypotheses(
+    Path("runs/A"), ["python", "train.py"],
+    {"seed": Fix(seed_everything=True), "deterministic": Fix(deterministic_algorithms=True)},
+    max_steps=30,
+)
+for r in records:
+    print(r.name, r.fix_verified, r.full_run_result, r.detail)
+```
+
+### Sharing a diagnosis: the capsule
+
+```bash
+torch-diverge run train.py --steps 30 --out runs --capsule runs/case.tdcapsule -- --lr 0.01
+torch-diverge capsule validate runs/case.tdcapsule     # structure and every hash
+torch-diverge capsule inspect runs/case.tdcapsule      # read it; nothing is extracted or executed
+```
+
+A capsule carries the findings and fingerprints, never weights, data, tensor values or the training
+command. Details and safety checks: [docs/capsule.md](docs/capsule.md).
+
 ### In pytest
 
 ```python
@@ -120,6 +190,25 @@ the cause (ENV, DATA or SEEDING). For a divergence inside a step it points you t
 | ATOMIC_ACCUM | scatter/index accumulation op that deterministic mode fixes or PyTorch rejects | `use_deterministic_algorithms(True)` |
 | CUBLAS | matmul op, deterministic mode on, `CUBLAS_WORKSPACE_CONFIG` unset | set it to `:4096:8` |
 | UNKNOWN_OP | none of the above | the op, its module and a stack trace |
+
+## torch-diverge and PyTorch DebugMode
+
+PyTorch's `DebugMode` logs and hashes operations in a region you choose. torch-diverge does not
+replace it: it finds *which step* of a long run to look at, makes that step reproducible, finds the
+first operation that differs, names the cause and tests a fix. When you want a closer look at that
+operation, wrap the replayed step in DebugMode. See [docs/debugmode.md](docs/debugmode.md).
+
+## Supported capabilities
+
+| Capability | Status |
+|---|---|
+| Two-run comparison, first divergent step (loss, batch, RNG, parameters, gradients, optimizer state) | CPU tested; one GPU run on Colab ([tests/gpu/README.md](tests/gpu/README.md)) |
+| Single-step replay and operation-level trace | CPU tested; CUDA only in that one Colab run |
+| Causes: ENV, DATA_WORKERS, DATA_SHUFFLE, SEEDING, CUDNN_ALGO, ATOMIC_ACCUM, CUBLAS, UNKNOWN_OP | rules unit-tested; seen on a real GPU for ATOMIC_ACCUM and CUDNN_ALGO only |
+| Fix verification record (cause, applied, replay, full runs) | CPU tested |
+| Reports (terminal, HTML, JSON) and the reproducibility capsule | CPU tested |
+| Schedulers, GradScaler, EMA, generators, custom state | via `td.auto(...)` / `td.register_state` |
+| `torch.compile`, DataParallel/DDP/FSDP, multi-GPU, TPU/XLA, MPS | refused or out of scope |
 
 ## Reading a diagnosis
 
@@ -177,8 +266,8 @@ traced operations and names only the first operation whose output differs. Desig
   of that code is in `recorder/dispatch.py`; if it breaks on a new version the tool falls back to
   module-level results and says so.
 - **Replay needs a script** that calls `td.auto` and `td.step`, and the batch at the replayed
-  step must match the recorded one. Models using in-place activations such as
-  `ReLU(inplace=True)` do not work with the module hooks used in replay.
+  step must match the recorded one. Models with in-place activations such as `ReLU(inplace=True)`
+  are replayed with tensor hooks (no module-level backward entries; see above).
 - **Heuristics.** A DataLoader `worker_init_fn` or generator that is present is reported as
   present; whether it seeds anything is reported as not verified. Backward-pass module attribution
   is exact for sequential models only.
@@ -190,16 +279,31 @@ traced operations and names only the first operation whose output differs. Desig
 - **Divergence size** in replay comes from output statistics, not a tensor diff.
 - Some divergence comes from hardware differences and cannot be fixed; it is reported as ENV.
 
+## Security
+
+Replay executes a script you name on the command line; the command stored in a run directory is
+never executed. Checkpoints hold tensors and plain values and are loaded without unpickling objects.
+Capsules are never extracted or executed, and are checked against path traversal, symlinks,
+oversize members and hash mismatches before anything is read. Not protected against: running a
+hostile training script (it is your code), a hostile `sitecustomize`, or a forged capsule with a
+consistent manifest (hashes show integrity, not origin). Full list: [docs/security.md](docs/security.md).
+
 ## Results
 
 - [benchmarks/results.md](benchmarks/results.md): measured detection, localisation,
   classification, verification and overhead numbers, and the case-study status.
-- [tests/gpu/README.md](tests/gpu/README.md): the first real-GPU run.
+- [docs/architecture.md](docs/architecture.md) section 6: measured CPU cost of the operation trace.
+- [tests/gpu/README.md](tests/gpu/README.md): the first real-GPU run. A new GPU run records its own
+  hardware and versions with `tests/gpu/record_environment.py`; CPU runs are never presented as GPU
+  validation.
+- [docs/demo.md](docs/demo.md): a complete demonstration with real output.
 
 ## Future work
 
-Multi-GPU (DDP/FSDP), TPU/XLA, Apple MPS, and frameworks other than PyTorch are out of scope
-for v1. The real-repo case studies are not done yet (see the benchmark results).
+- A GPU run of the current version, with its environment recorded (the notebook is prepared).
+- Real-repository case studies (not done yet, see the benchmark results).
+- Multi-GPU (DDP/FSDP), TPU/XLA, Apple MPS and `torch.compile` support.
+- Signed capsules; reading `DebugMode` logs as an additional operation trace.
 
 ## License
 
